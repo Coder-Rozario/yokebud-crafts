@@ -383,7 +383,8 @@ const dbConfig = {
   queueLimit: 0,
   connectTimeout: 60000,
   enableKeepAlive: true,
-  keepAliveInitialDelay: 10000
+  keepAliveInitialDelay: 10000,
+  jsonStrings: true
 };
 
 // Create a connection pool
@@ -7056,6 +7057,73 @@ const sendUserOtpEmail = async (email, otp, purpose = 'login') => {
       try { await conn.query(`ALTER TABLE user_profiles ${alter}`); } catch (e) { console.warn('user_profiles alter skipped:', e.message); }
     }
 
+    // Deduplicate user_profiles: user_id must be unique so that
+    // INSERT ... ON DUPLICATE KEY UPDATE works correctly and login never
+    // creates a second profile row for an existing account.
+    try {
+      // Merge any non-null data from duplicate rows into the earliest row
+      // (lowest id) so we don't lose profile details during cleanup.
+      await conn.query(`
+        UPDATE user_profiles target
+        JOIN (
+          SELECT
+            user_id,
+            MIN(id) AS keep_id,
+            MAX(first_name) AS first_name,
+            MAX(last_name) AS last_name,
+            MAX(phone) AS phone,
+            MAX(address) AS address,
+            MAX(house_number) AS house_number,
+            MAX(apartment) AS apartment,
+            MAX(landmark) AS landmark,
+            MAX(city) AS city,
+            MAX(state) AS state,
+            MAX(zip_code) AS zip_code,
+            MAX(country) AS country,
+            MAX(profile_picture) AS profile_picture,
+            MAX(date_of_birth) AS date_of_birth
+          FROM user_profiles
+          GROUP BY user_id
+          HAVING COUNT(*) > 1
+        ) merged ON target.id = merged.keep_id
+        SET
+          target.first_name = COALESCE(target.first_name, merged.first_name),
+          target.last_name = COALESCE(target.last_name, merged.last_name),
+          target.phone = COALESCE(target.phone, merged.phone),
+          target.address = COALESCE(target.address, merged.address),
+          target.house_number = COALESCE(target.house_number, merged.house_number),
+          target.apartment = COALESCE(target.apartment, merged.apartment),
+          target.landmark = COALESCE(target.landmark, merged.landmark),
+          target.city = COALESCE(target.city, merged.city),
+          target.state = COALESCE(target.state, merged.state),
+          target.zip_code = COALESCE(target.zip_code, merged.zip_code),
+          target.country = COALESCE(target.country, merged.country),
+          target.profile_picture = COALESCE(target.profile_picture, merged.profile_picture),
+          target.date_of_birth = COALESCE(target.date_of_birth, merged.date_of_birth)
+      `);
+      // Remove every duplicate row, keeping only the earliest (lowest id) per user_id.
+      await conn.query(`
+        DELETE p1 FROM user_profiles p1
+        JOIN user_profiles p2 ON p1.user_id = p2.user_id AND p1.id > p2.id
+      `);
+    } catch (e) {
+      console.warn('user_profiles dedup skipped:', e.message);
+    }
+
+    // Ensure user_id has a UNIQUE key (idempotent check avoids duplicate-key errors).
+    try {
+      const [idxRows] = await conn.query(
+        `SELECT INDEX_NAME FROM INFORMATION_SCHEMA.STATISTICS
+         WHERE TABLE_SCHEMA = ? AND TABLE_NAME = 'user_profiles' AND COLUMN_NAME = 'user_id' AND NON_UNIQUE = 0`,
+        [dbName]
+      );
+      if (idxRows.length === 0) {
+        await conn.query('ALTER TABLE user_profiles ADD UNIQUE KEY uniq_user_id (user_id)');
+      }
+    } catch (e) {
+      console.warn('user_profiles unique key add skipped:', e.message);
+    }
+
     await conn.query(`
       CREATE TABLE IF NOT EXISTS user_otps (
         id INT AUTO_INCREMENT PRIMARY KEY,
@@ -7257,14 +7325,6 @@ app.post('/api/user/auth/firebase-google', async (req, res) => {
           userId,
         ]
       );
-      await conn.query(
-        `INSERT INTO user_profiles (user_id, first_name, last_name, profile_picture) VALUES (?, ?, ?, ?)
-         ON DUPLICATE KEY UPDATE
-           first_name = COALESCE(NULLIF(first_name, ''), VALUES(first_name)),
-           last_name = COALESCE(NULLIF(last_name, ''), VALUES(last_name)),
-           profile_picture = COALESCE(NULLIF(profile_picture, ''), VALUES(profile_picture))`,
-        [userId, firstName, lastName, fbUser.photoURL || null]
-      );
     } else {
       userId = `usr_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
       await conn.query(
@@ -7279,13 +7339,28 @@ app.post('/api/user/auth/firebase-google', async (req, res) => {
           fbUser.emailVerified ? 1 : 0,
         ]
       );
+    }
+
+    // Upsert profile: keep a single row per user_id and fill in any missing
+    // identity fields from the Google account.
+    const [profileExists] = await conn.query(
+      'SELECT id FROM user_profiles WHERE user_id = ? LIMIT 1',
+      [userId]
+    );
+    if (profileExists.length === 0) {
       await conn.query(
-        `INSERT INTO user_profiles (user_id, first_name, last_name, profile_picture) VALUES (?, ?, ?, ?)
-         ON DUPLICATE KEY UPDATE
-           first_name = COALESCE(NULLIF(first_name, ''), VALUES(first_name)),
-           last_name = COALESCE(NULLIF(last_name, ''), VALUES(last_name)),
-           profile_picture = COALESCE(NULLIF(profile_picture, ''), VALUES(profile_picture))`,
+        'INSERT INTO user_profiles (user_id, first_name, last_name, profile_picture) VALUES (?, ?, ?, ?)',
         [userId, firstName, lastName, fbUser.photoURL || null]
+      );
+    } else {
+      await conn.query(
+        `UPDATE user_profiles SET
+           first_name = COALESCE(NULLIF(first_name, ''), ?),
+           last_name = COALESCE(NULLIF(last_name, ''), ?),
+           profile_picture = COALESCE(NULLIF(profile_picture, ''), ?),
+           updated_at = NOW()
+         WHERE user_id = ?`,
+        [firstName, lastName, fbUser.photoURL || null, userId]
       );
     }
 
@@ -7300,7 +7375,9 @@ app.post('/api/user/auth/firebase-google', async (req, res) => {
     res.json({
       success: true,
       token,
-      user: profile || { user_id: userId, first_name: firstName, last_name: lastName },
+      user: profile
+        ? { ...profile, email }
+        : { user_id: userId, first_name: firstName, last_name: lastName, email },
     });
   } catch (err) {
     if (conn) { try { conn.release(); } catch (_) {} }
@@ -7434,11 +7511,15 @@ app.post('/api/user/login/verify-otp', async (req, res) => {
     }
     const userId = credRows[0].user_id;
 
-    await conn.query(
-      `INSERT INTO user_profiles (user_id) VALUES (?)
-       ON DUPLICATE KEY UPDATE updated_at = NOW()`,
+    // Only create a profile row if one does not already exist for this user.
+    // user_id is UNIQUE, so this guarantees a single profile per account.
+    const [existingProfile] = await conn.query(
+      'SELECT id FROM user_profiles WHERE user_id = ? LIMIT 1',
       [userId]
     );
+    if (existingProfile.length === 0) {
+      await conn.query('INSERT INTO user_profiles (user_id) VALUES (?)', [userId]);
+    }
 
     await conn.query('COMMIT');
 
@@ -7452,7 +7533,9 @@ app.post('/api/user/login/verify-otp', async (req, res) => {
     res.json({
       success: true,
       token,
-      user: profileRows[0] || { user_id: userId },
+      user: profileRows[0]
+        ? { ...profileRows[0], email: normalizedEmail }
+        : { user_id: userId, email: normalizedEmail },
     });
   } catch (err) {
     if (conn) { try { conn.query('ROLLBACK'); conn.release(); } catch (_) {} }
@@ -7496,17 +7579,31 @@ app.post('/api/user/register/verify-otp', async (req, res) => {
       return res.status(400).json({ success: false, message: 'Invalid OTP. Please check and try again.' });
     }
 
-    const userId = `usr_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
-    await conn.query(
-      `INSERT INTO user_credentials (user_id, email, auth_provider) VALUES (?, ?, 'email')
-       ON DUPLICATE KEY UPDATE updated_at = NOW()`,
-      [userId, normalizedEmail]
+    // Reuse the existing account if the email was already registered (defensive
+    // guard in case two registration attempts race past the send-otp check).
+    const [existingCred] = await conn.query(
+      'SELECT user_id FROM user_credentials WHERE email = ? LIMIT 1',
+      [normalizedEmail]
     );
-    await conn.query(
-      `INSERT INTO user_profiles (user_id) VALUES (?)
-       ON DUPLICATE KEY UPDATE updated_at = NOW()`,
+    let userId;
+    if (existingCred.length > 0) {
+      userId = existingCred[0].user_id;
+    } else {
+      userId = `usr_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+      await conn.query(
+        'INSERT INTO user_credentials (user_id, email, auth_provider) VALUES (?, ?, \'email\')',
+        [userId, normalizedEmail]
+      );
+    }
+
+    // Only create a profile row if one does not already exist for this user.
+    const [existingProfile] = await conn.query(
+      'SELECT id FROM user_profiles WHERE user_id = ? LIMIT 1',
       [userId]
     );
+    if (existingProfile.length === 0) {
+      await conn.query('INSERT INTO user_profiles (user_id) VALUES (?)', [userId]);
+    }
     await conn.query('UPDATE user_otps SET is_used = 1 WHERE id = ?', [otpRec.id]);
     await conn.query('COMMIT');
 
@@ -7520,7 +7617,9 @@ app.post('/api/user/register/verify-otp', async (req, res) => {
     res.json({
       success: true,
       token,
-      user: profileRows[0] || { user_id: userId },
+      user: profileRows[0]
+        ? { ...profileRows[0], email: normalizedEmail }
+        : { user_id: userId, email: normalizedEmail },
     });
   } catch (err) {
     if (conn) { try { conn.query('ROLLBACK'); conn.release(); } catch (_) {} }
@@ -7534,8 +7633,15 @@ app.get('/api/user/profile', requireUserAuth, async (req, res) => {
   try {
     const userId = req.user.userId;
     conn = await pool.getConnection();
+    // user_profiles.user_id is UNIQUE; join user_credentials to expose the
+    // account email (not stored in profiles).
     const [profileRows] = await conn.query(
-      'SELECT * FROM user_profiles WHERE user_id = ? LIMIT 1',
+      `SELECT p.*, c.email
+         FROM user_profiles p
+         LEFT JOIN user_credentials c ON c.user_id = p.user_id
+        WHERE p.user_id = ?
+        ORDER BY p.id ASC
+        LIMIT 1`,
       [userId]
     );
     if (profileRows.length === 0) {
@@ -7544,7 +7650,12 @@ app.get('/api/user/profile', requireUserAuth, async (req, res) => {
         [userId]
       );
       const [pRows] = await conn.query(
-        'SELECT * FROM user_profiles WHERE user_id = ? LIMIT 1',
+        `SELECT p.*, c.email
+           FROM user_profiles p
+           LEFT JOIN user_credentials c ON c.user_id = p.user_id
+          WHERE p.user_id = ?
+          ORDER BY p.id ASC
+          LIMIT 1`,
         [userId]
       );
       conn.release();
@@ -7568,31 +7679,43 @@ app.put('/api/user/profile', requireUserAuth, async (req, res) => {
       'first_name','last_name','phone','address','house_number','apartment',
       'landmark','city','state','zip_code','country','profile_picture','date_of_birth'
     ];
-    const fields = [];
-    const values = [];
-    for (const key of allowed) {
-      if (body[key] !== undefined) {
-        fields.push(`${key} = ?`);
-        values.push(body[key] === '' ? null : body[key]);
-      }
-    }
+    const providedKeys = allowed.filter((key) => body[key] !== undefined);
+    const fields = providedKeys.map((key) => `${key} = ?`);
+    const values = providedKeys.map((key) => (body[key] === '' ? null : body[key]));
+
     conn = await pool.getConnection();
-    if (fields.length > 0) {
-      values.push(userId);
+
+    const [existing] = await conn.query(
+      'SELECT id FROM user_profiles WHERE user_id = ? LIMIT 1',
+      [userId]
+    );
+
+    if (existing.length > 0) {
+      // user_profiles.user_id is UNIQUE, so there is exactly one row to update.
+      const setClause = fields.length > 0
+        ? `${fields.join(', ')}, updated_at = NOW()`
+        : 'updated_at = NOW()';
       await conn.query(
-        `INSERT INTO user_profiles (user_id, ${allowed.join(', ')})
-         VALUES (?, ${allowed.map(() => 'NULL').join(', ')})
-         ON DUPLICATE KEY UPDATE ${fields.join(', ')}, updated_at = NOW()`,
+        `UPDATE user_profiles SET ${setClause} WHERE user_id = ?`,
+        [...values, userId]
+      );
+    } else if (providedKeys.length > 0) {
+      await conn.query(
+        `INSERT INTO user_profiles (user_id, ${providedKeys.join(', ')})
+         VALUES (?, ${providedKeys.map(() => '?').join(', ')})`,
         [userId, ...values]
       );
     } else {
-      await conn.query(
-        'INSERT INTO user_profiles (user_id) VALUES (?) ON DUPLICATE KEY UPDATE updated_at = NOW()',
-        [userId]
-      );
+      await conn.query('INSERT INTO user_profiles (user_id) VALUES (?)', [userId]);
     }
+
     const [profileRows] = await conn.query(
-      'SELECT * FROM user_profiles WHERE user_id = ? LIMIT 1',
+      `SELECT p.*, c.email
+         FROM user_profiles p
+         LEFT JOIN user_credentials c ON c.user_id = p.user_id
+        WHERE p.user_id = ?
+        ORDER BY p.id ASC
+        LIMIT 1`,
       [userId]
     );
     conn.release();
@@ -8010,10 +8133,9 @@ app.post('/api/create-checkout-session', async (req, res) => {
         order_id: orderId,
         user_id: userId || '',
         customer_email: customer?.email || '',
-        items_json: JSON.stringify(items || []),
-        customer_json: JSON.stringify(customer || {}),
         shipping_method: shippingMethod || '',
         promo_code: req.body?.promoCode || '',
+        items_count: String((items || []).length),
       },
       customer_email: customer?.email || undefined,
     });
