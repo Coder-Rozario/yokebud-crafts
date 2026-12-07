@@ -109,6 +109,7 @@ app.get('/version.json', (req, res) => {
   }));
 });
 
+app.use('/api/stripe/webhook', express.raw({ type: 'application/json' }));
 app.use(bodyParser.json({ limit: '500mb' }));
 app.use(bodyParser.urlencoded({ extended: true, limit: '500mb' }));
 app.use(cookieParser());
@@ -7733,7 +7734,11 @@ app.get('/api/user/orders', requireUserAuth, async (req, res) => {
     const userId = req.user.userId;
     conn = await pool.getConnection();
     const [rows] = await conn.query(
-      `SELECT * FROM orders WHERE user_id = ? ORDER BY created_at DESC`,
+      `SELECT * FROM orders
+       WHERE user_id = ?
+         AND (LOWER(COALESCE(payment_method, '')) <> 'stripe'
+              OR LOWER(COALESCE(payment_status, '')) IN ('paid', 'succeeded'))
+       ORDER BY created_at DESC`,
       [userId]
     );
     conn.release();
@@ -7900,6 +7905,150 @@ const parseOrderRow = (o) => {
   return parsed;
 };
 
+async function ensurePendingStripeCheckoutsSchema(connection) {
+  await connection.query(`
+    CREATE TABLE IF NOT EXISTS stripe_pending_checkouts (
+      order_id VARCHAR(100) NOT NULL PRIMARY KEY,
+      session_id VARCHAR(255) NOT NULL UNIQUE,
+      order_data LONGTEXT NOT NULL,
+      created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+    )
+  `);
+}
+
+async function finalizePaidStripeSession(session) {
+  if (!session?.id || session.payment_status !== 'paid') {
+    throw new Error('Stripe session is not paid');
+  }
+
+  const orderId = String(session.metadata?.order_id || '');
+  if (!orderId) throw new Error('Stripe session is missing its order reference');
+
+  const connection = await pool.getConnection();
+  try {
+    await ensurePendingStripeCheckoutsSchema(connection);
+    await connection.beginTransaction();
+
+    const [pendingRows] = await connection.query(
+      'SELECT order_data FROM stripe_pending_checkouts WHERE order_id = ? AND session_id = ? FOR UPDATE',
+      [orderId, session.id]
+    );
+    const paymentId = session.id;
+
+    if (pendingRows.length === 0) {
+      const [existingRows] = await connection.query(
+        'SELECT payment_id FROM orders WHERE order_id = ? LIMIT 1',
+        [orderId]
+      );
+      if (existingRows.length > 0 && existingRows[0].payment_id === paymentId) {
+        await connection.query('UPDATE orders SET status = ?, payment_status = ?, updated_at = NOW() WHERE order_id = ?', [
+          'paid', 'paid', orderId
+        ]);
+        await connection.commit();
+        return { orderId, alreadyFinalized: true };
+      }
+      throw new Error('No matching pending checkout was found');
+    }
+
+    const data = JSON.parse(pendingRows[0].order_data);
+    const name = data.name || null;
+    await connection.query(
+      `INSERT INTO orders (order_id, user_id, customer_name, customer_email, customer_phone, customer_country,
+                           status, payment_method, payment_status, payment_id, subtotal, shipping, total,
+                           currency, shipping_method, shipping_address, customer_info, items, promo_code)
+       VALUES (?, ?, ?, ?, ?, ?, 'paid', 'stripe', 'paid', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON DUPLICATE KEY UPDATE
+         status = IF(payment_id = VALUES(payment_id), 'paid', status),
+         payment_status = IF(payment_id = VALUES(payment_id), 'paid', payment_status),
+         updated_at = IF(payment_id = VALUES(payment_id), NOW(), updated_at)`,
+      [
+        orderId, data.userId || null, name, data.customer?.email || null,
+        data.customer?.phone || null, data.customer?.country || null, paymentId,
+        Number(data.totals?.subtotal || 0), Number(data.totals?.shipping || 0),
+        Number(data.totals?.total || 0), (data.currency || 'EUR').toUpperCase(),
+        data.shippingMethod || null,
+        data.shippingAddress ? JSON.stringify(data.shippingAddress) : null,
+        data.customer ? JSON.stringify(data.customer) : null,
+        data.items ? JSON.stringify(data.items) : null,
+        data.promoCode || null,
+      ]
+    );
+
+    const [savedRows] = await connection.query(
+      'SELECT payment_id FROM orders WHERE order_id = ? LIMIT 1',
+      [orderId]
+    );
+    if (!savedRows.length || savedRows[0].payment_id !== paymentId) {
+      throw new Error('Order reference already belongs to another payment');
+    }
+
+    await connection.query('DELETE FROM stripe_pending_checkouts WHERE order_id = ?', [orderId]);
+    await connection.commit();
+    return { orderId };
+  } catch (error) {
+    try { await connection.rollback(); } catch (_) {}
+    throw error;
+  } finally {
+    connection.release();
+  }
+}
+
+app.post('/api/stripe/webhook', async (req, res) => {
+  if (!stripe || !process.env.STRIPE_WEBHOOK_SECRET) {
+    return res.status(503).json({ success: false, message: 'Stripe webhook is not configured' });
+  }
+
+  let event;
+  try {
+    event = stripe.webhooks.constructEvent(
+      req.body,
+      req.headers['stripe-signature'],
+      process.env.STRIPE_WEBHOOK_SECRET
+    );
+  } catch (error) {
+    return res.status(400).send(`Webhook signature verification failed: ${error.message}`);
+  }
+
+  try {
+    if (event.type === 'checkout.session.completed' || event.type === 'checkout.session.async_payment_succeeded') {
+      await finalizePaidStripeSession(event.data.object);
+    } else if (event.type === 'checkout.session.expired') {
+      const connection = await pool.getConnection();
+      try {
+        await ensurePendingStripeCheckoutsSchema(connection);
+        await connection.query('DELETE FROM stripe_pending_checkouts WHERE session_id = ?', [event.data.object.id]);
+      } finally {
+        connection.release();
+      }
+    }
+    res.json({ received: true });
+  } catch (error) {
+    console.error('Stripe webhook order finalization error:', error);
+    res.status(500).json({ success: false, message: 'Failed to finalize paid order' });
+  }
+});
+
+app.post('/api/confirm-checkout-session', async (req, res) => {
+  try {
+    if (!stripe) return res.status(503).json({ success: false, message: 'Stripe payments are unavailable' });
+    const sessionId = String(req.body?.sessionId || '');
+    if (!sessionId.startsWith('cs_')) {
+      return res.status(400).json({ success: false, message: 'Valid Stripe session ID required' });
+    }
+
+    const session = await stripe.checkout.sessions.retrieve(sessionId);
+    if (session.payment_status !== 'paid') {
+      return res.status(409).json({ success: false, message: 'Payment has not been completed' });
+    }
+
+    const result = await finalizePaidStripeSession(session);
+    res.json({ success: true, orderId: result.orderId });
+  } catch (error) {
+    console.error('Confirm Stripe checkout error:', error);
+    res.status(500).json({ success: false, message: 'Unable to confirm payment' });
+  }
+});
+
 app.get('/api/orders', async (req, res) => {
   let conn;
   try {
@@ -7921,10 +8070,14 @@ app.get('/api/orders', async (req, res) => {
     }
     conn = await pool.getConnection();
     let rows;
+    const paidStripeFilter = "(LOWER(COALESCE(payment_method, '')) <> 'stripe' OR LOWER(COALESCE(payment_status, '')) IN ('paid', 'succeeded'))";
     if (isAdmin) {
-      [rows] = await conn.query('SELECT * FROM orders ORDER BY created_at DESC');
+      [rows] = await conn.query(`SELECT * FROM orders WHERE ${paidStripeFilter} ORDER BY created_at DESC`);
     } else if (filterByUserId) {
-      [rows] = await conn.query('SELECT * FROM orders WHERE user_id = ? ORDER BY created_at DESC', [filterByUserId]);
+      [rows] = await conn.query(
+        `SELECT * FROM orders WHERE user_id = ? AND ${paidStripeFilter} ORDER BY created_at DESC`,
+        [filterByUserId]
+      );
     } else {
       conn.release();
       return res.status(401).json({ success: false, message: 'Authentication required' });
@@ -7945,7 +8098,14 @@ app.get('/api/orders/:orderId', async (req, res) => {
     const orderId = String(req.params.orderId || '');
     if (!orderId) return res.status(400).json({ success: false, message: 'Order ID required' });
     conn = await pool.getConnection();
-    const [rows] = await conn.query('SELECT * FROM orders WHERE order_id = ? LIMIT 1', [orderId]);
+    const [rows] = await conn.query(
+      `SELECT * FROM orders
+       WHERE order_id = ?
+         AND (LOWER(COALESCE(payment_method, '')) <> 'stripe'
+              OR LOWER(COALESCE(payment_status, '')) IN ('paid', 'succeeded'))
+       LIMIT 1`,
+      [orderId]
+    );
     if (rows.length === 0) {
       conn.release();
       return res.status(404).json({ success: false, message: 'Order not found' });
@@ -8050,41 +8210,7 @@ app.post('/api/create-checkout-session', async (req, res) => {
     const { items, currency, customer, totals, shippingMethod, shipping, successUrl, cancelUrl } = req.body || {};
     const total = Number((totals && totals.total != null) ? totals.total : (calculateItemsMerchandiseTotal(items) + Number(shipping || 0))) || 0;
     if (!stripe) {
-      conn = await pool.getConnection();
-      const orderId = `ORD-${Date.now()}-${Math.random().toString(36).slice(2, 7).toUpperCase()}`;
-      let userId = null;
-      try {
-        const authHeader = req.headers.authorization || req.headers.Authorization || '';
-        if (authHeader.startsWith('Bearer ')) {
-          const decoded = jwt.verify(authHeader.slice(7), JWT_SECRET);
-          if (decoded.type === 'user') userId = decoded.userId;
-        }
-      } catch (_) {}
-      const name = [customer?.firstName, customer?.lastName].filter(Boolean).join(' ') || customer?.name || null;
-      await conn.query(
-        `INSERT INTO orders (order_id, user_id, customer_name, customer_email, customer_phone, customer_country,
-                             status, payment_method, subtotal, shipping, total, currency, shipping_method,
-                             shipping_address, customer_info, items, promo_code)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        [
-          orderId, userId, name, customer?.email || null, customer?.phone || null, customer?.country || null,
-          'paid', 'fallback',
-          Number(totals?.subtotal || 0), Number(totals?.shipping || 0), Number(total),
-          (currency || 'EUR').toUpperCase(), shippingMethod || null,
-          customer ? JSON.stringify({
-            name, address: customer?.address || customer?.shippingAddress || null,
-            city: customer?.city || null, state: customer?.state || null,
-            zip: customer?.zip || customer?.zip_code || null, country: customer?.country || null,
-            phone: customer?.phone || null,
-          }) : null,
-          customer ? JSON.stringify(customer) : null,
-          items ? JSON.stringify(items) : null,
-          req.body?.promoCode || null,
-        ]
-      );
-      conn.release();
-      const fallbackUrl = (successUrl || '').replace('{CHECKOUT_SESSION_ID}', orderId);
-      return res.json({ success: true, url: fallbackUrl, orderId, offline: true });
+      return res.status(503).json({ success: false, message: 'Stripe payments are unavailable' });
     }
 
     const lineItems = (items || []).map(it => {
@@ -8141,26 +8267,34 @@ app.post('/api/create-checkout-session', async (req, res) => {
     });
 
     conn = await pool.getConnection();
+    await ensurePendingStripeCheckoutsSchema(conn);
     const name = [customer?.firstName, customer?.lastName].filter(Boolean).join(' ') || customer?.name || null;
+    const shippingAddress = customer ? {
+      name,
+      address: customer?.address || customer?.shippingAddress || null,
+      city: customer?.city || null,
+      state: customer?.state || null,
+      zip: customer?.zip || customer?.zip_code || null,
+      country: customer?.country || null,
+      phone: customer?.phone || null,
+    } : null;
     await conn.query(
-      `INSERT INTO orders (order_id, user_id, customer_name, customer_email, customer_phone, customer_country,
-                           status, payment_method, payment_id, subtotal, shipping, total, currency, shipping_method,
-                           shipping_address, customer_info, items, promo_code)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      `INSERT INTO stripe_pending_checkouts (order_id, session_id, order_data)
+       VALUES (?, ?, ?)`,
       [
-        orderId, userId, name, customer?.email || null, customer?.phone || null, customer?.country || null,
-        'pending', 'stripe', session.id,
-        Number(totals?.subtotal || 0), Number(totals?.shipping || 0), Number(total),
-        (currency || 'EUR').toUpperCase(), shippingMethod || null,
-        customer ? JSON.stringify({
-          name, address: customer?.address || customer?.shippingAddress || null,
-          city: customer?.city || null, state: customer?.state || null,
-          zip: customer?.zip || customer?.zip_code || null, country: customer?.country || null,
-          phone: customer?.phone || null,
-        }) : null,
-        customer ? JSON.stringify(customer) : null,
-        items ? JSON.stringify(items) : null,
-        req.body?.promoCode || null,
+        orderId,
+        session.id,
+        JSON.stringify({
+          userId,
+          name,
+          customer: customer || null,
+          totals: { ...(totals || {}), total },
+          currency: currency || 'EUR',
+          shippingMethod: shippingMethod || null,
+          shippingAddress,
+          items: items || [],
+          promoCode: req.body?.promoCode || null,
+        }),
       ]
     );
     conn.release();
@@ -8172,80 +8306,29 @@ app.post('/api/create-checkout-session', async (req, res) => {
   }
 });
 
-app.post('/api/checkout', async (req, res) => {
-  let conn;
-  try {
-    const body = req.body || {};
-    const items = body.items || [];
-    const customer = body.customer || {};
-    const totals = body.totals || {};
-    if (!items.length) return res.status(400).json({ success: false, message: 'Cart is empty' });
-    const orderId = body.orderId || `ORD-${Date.now()}-${Math.random().toString(36).slice(2, 7).toUpperCase()}`;
-
-    let userId = null;
-    try {
-      const authHeader = req.headers.authorization || req.headers.Authorization || '';
-      if (authHeader.startsWith('Bearer ')) {
-        const decoded = jwt.verify(authHeader.slice(7), JWT_SECRET);
-        if (decoded.type === 'user') userId = decoded.userId;
-      }
-    } catch (_) {}
-
-    conn = await pool.getConnection();
-    const [existing] = await conn.query('SELECT id FROM orders WHERE order_id = ? LIMIT 1', [orderId]);
-    const name = [customer?.firstName, customer?.lastName].filter(Boolean).join(' ') || customer?.name || null;
-    const shippingInfo = customer?.shipping || customer?.shippingAddress || customer;
-    if (existing.length === 0) {
-      await conn.query(
-        `INSERT INTO orders (order_id, user_id, customer_name, customer_email, customer_phone, customer_country,
-                             status, payment_method, payment_status, payment_id,
-                             subtotal, shipping, tax, discount, total, currency, shipping_method,
-                             shipping_address, customer_info, items, product_details, promo_code, notes)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        [
-          orderId, userId, name, customer?.email || null, customer?.phone || null, customer?.country || null,
-          body.payment_status === 'succeeded' || body.status === 'paid' ? 'paid' : 'pending',
-          body.paymentMethod || body.payment_method || 'card',
-          body.payment_status || null,
-          body.payment_id || body.transactionId || null,
-          Number(totals.subtotal || 0), Number(totals.shipping || 0), Number(totals.tax || 0), Number(totals.discount || 0), Number(totals.total || 0),
-          (body.currency || 'EUR').toUpperCase(),
-          body.shippingMethod || null,
-          JSON.stringify({
-            name, address_line1: shippingInfo?.address || shippingInfo?.address_line1 || customer?.address || null,
-            city: shippingInfo?.city || customer?.city || null, state: shippingInfo?.state || customer?.state || null,
-            zip: shippingInfo?.zip || shippingInfo?.zip_code || customer?.zip || customer?.zip_code || null,
-            country: shippingInfo?.country || customer?.country || null,
-            phone: customer?.phone || shippingInfo?.phone || null,
-          }),
-          JSON.stringify(customer),
-          JSON.stringify(items),
-          body.product_details ? JSON.stringify(body.product_details) : null,
-          body.promoCode || body.promo_code || null,
-          body.notes || null,
-        ]
-      );
-    } else {
-      await conn.query(
-        `UPDATE orders SET
-          status = ?, payment_status = ?, payment_id = ?, total = ?, updated_at = NOW()
-         WHERE order_id = ?`,
-        [
-          body.payment_status === 'succeeded' || body.status === 'paid' ? 'paid' : 'pending',
-          body.payment_status || null,
-          body.payment_id || body.transactionId || null,
-          Number(totals.total || 0),
-          orderId,
-        ]
-      );
-    }
-    conn.release();
-    res.json({ success: true, orderId });
-  } catch (err) {
-    if (conn) { try { conn.release(); } catch (_) {} }
-    console.error('Checkout store error:', err);
-    res.status(500).json({ success: false, message: err.message || 'Failed to store order' });
+app.post('/api/checkout', (req, res) => {
+  const sessionId = String(req.body?.sessionId || req.body?.paymentId || '');
+  if (!stripe || !sessionId.startsWith('cs_')) {
+    return res.status(400).json({
+      success: false,
+      message: 'A valid Stripe checkout session is required to confirm payment.',
+    });
   }
+
+  stripe.checkout.sessions.retrieve(sessionId)
+    .then(async (session) => {
+      if (session.payment_status !== 'paid') {
+        return res.status(409).json({ success: false, message: 'Payment has not been completed' });
+      }
+      const result = await finalizePaidStripeSession(session);
+      return res.json({ success: true, orderId: result.orderId });
+    })
+    .catch((error) => {
+      console.error('Legacy Stripe checkout confirmation error:', error);
+      if (!res.headersSent) {
+        res.status(500).json({ success: false, message: 'Unable to confirm payment' });
+      }
+    });
 });
 
 // ==================== END ORDERS & CHECKOUT SYSTEM ====================
