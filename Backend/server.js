@@ -7210,6 +7210,8 @@ const sendUserOtpEmail = async (email, otp, purpose = 'login') => {
         discount DECIMAL(12,2) NOT NULL DEFAULT 0,
         total DECIMAL(12,2) NOT NULL DEFAULT 0,
         currency VARCHAR(10) NOT NULL DEFAULT 'EUR',
+        tax_rate DECIMAL(6,2) NULL,
+        tax_details JSON NULL,
         shipping_method VARCHAR(100) NULL,
         shipping_address JSON NULL,
         customer_info JSON NULL,
@@ -7252,6 +7254,8 @@ const sendUserOtpEmail = async (email, otp, purpose = 'login') => {
     if (!ordColSet.has('discount')) ordMissing.push(`ADD COLUMN discount DECIMAL(12,2) NOT NULL DEFAULT 0`);
     if (!ordColSet.has('total')) ordMissing.push(`ADD COLUMN total DECIMAL(12,2) NOT NULL DEFAULT 0`);
     if (!ordColSet.has('currency')) ordMissing.push(`ADD COLUMN currency VARCHAR(10) NOT NULL DEFAULT 'EUR'`);
+    if (!ordColSet.has('tax_rate')) ordMissing.push(`ADD COLUMN tax_rate DECIMAL(6,2) NULL`);
+    if (!ordColSet.has('tax_details')) ordMissing.push(`ADD COLUMN tax_details JSON NULL`);
     if (!ordColSet.has('shipping_method')) ordMissing.push(`ADD COLUMN shipping_method VARCHAR(100) NULL`);
     if (!ordColSet.has('shipping_address')) ordMissing.push(`ADD COLUMN shipping_address JSON NULL`);
     if (!ordColSet.has('customer_info')) ordMissing.push(`ADD COLUMN customer_info JSON NULL`);
@@ -7887,17 +7891,21 @@ app.delete('/api/user/wishlist/:productId', requireUserAuth, async (req, res) =>
 const parseOrderRow = (o) => {
   if (!o) return o;
   const parsed = { ...o };
-  for (const key of ['shipping_address','customer_info','items','product_details']) {
+  for (const key of ['shipping_address','customer_info','items','product_details','tax_details']) {
     if (parsed[key] && typeof parsed[key] === 'string') {
       try { parsed[key] = JSON.parse(parsed[key]); } catch (_) {}
     }
   }
+  const taxRate = o.tax_rate != null ? parseFloat(o.tax_rate) : null;
   const totals = {
     subtotal: parseFloat(o.subtotal || 0),
     shipping: parseFloat(o.shipping || 0),
     tax: parseFloat(o.tax || 0),
     discount: parseFloat(o.discount || 0),
     total: parseFloat(o.total || 0),
+    taxRate,
+    taxDetails: parsed.tax_details || null,
+    currency: o.currency || 'EUR',
   };
   parsed.totals = totals;
   parsed.customer = parsed.customer_info || {};
@@ -7914,6 +7922,281 @@ async function ensurePendingStripeCheckoutsSchema(connection) {
       created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
     )
   `);
+}
+
+// ==================== STRIPE TAX (VAT) SUPPORT ====================
+// Stripe Tax uses an origin address and tax codes configured in the Stripe
+// Dashboard (Settings -> Tax). Product prices are treated as VAT-exclusive.
+const STRIPE_SHIPPING_TAX_CODE = process.env.STRIPE_SHIPPING_TAX_CODE || 'txcd_92010001';
+// Product tax code for the goods sold (physical products). Defaults to the
+// Stripe category "General - Tangible Goods" so the physical-goods treatment is
+// explicit instead of relying on the account-wide default.
+const STRIPE_PRODUCT_TAX_CODE = process.env.STRIPE_PRODUCT_TAX_CODE || 'txcd_99999999';
+
+// Countries Stripe Checkout can collect a shipping address for.
+const STRIPE_ALLOWED_SHIPPING_COUNTRIES = [
+  'AC','AD','AE','AF','AG','AI','AL','AM','AO','AQ','AR','AT','AU','AW','AX','AZ','BA','BB','BD','BE','BF','BG','BH','BI','BJ','BL','BM','BN','BO','BQ','BR','BS','BT','BV','BW','BY','BZ',
+  'CA','CD','CF','CG','CH','CI','CK','CL','CM','CN','CO','CR','CV','CW','CY','CZ','DE','DJ','DK','DM','DO','DZ','EC','EE','EG','EH','ER','ES','ET','FI','FJ','FK','FO','FR',
+  'GA','GB','GD','GE','GF','GG','GH','GI','GL','GM','GN','GP','GQ','GR','GS','GT','GU','GW','GY','HK','HN','HR','HT','HU','ID','IE','IL','IM','IN','IO','IQ','IS','IT',
+  'JE','JM','JO','JP','KE','KG','KH','KI','KM','KN','KR','KW','KY','KZ','LA','LB','LC','LI','LK','LR','LS','LT','LU','LV','LY',
+  'MA','MC','MD','ME','MF','MG','MK','ML','MM','MN','MO','MQ','MR','MS','MT','MU','MV','MW','MX','MY','MZ','NA','NC','NE','NG','NI','NL','NO','NP','NR','NU','NZ',
+  'OM','PA','PE','PF','PG','PH','PK','PL','PM','PN','PR','PS','PT','PY','QA','RE','RO','RS','RU','RW','SA','SB','SC','SE','SG','SH','SI','SJ','SK','SL','SM','SN','SO','SR','SS','ST','SV','SX','SZ',
+  'TA','TC','TD','TF','TG','TH','TJ','TK','TL','TM','TN','TO','TR','TT','TV','TW','TZ','UA','UG','US','UY','UZ','VA','VC','VE','VG','VN','VU','WF','WS','XK','YE','YT','ZA','ZM','ZW','ZZ'
+];
+
+function isStripeTaxEnabled() {
+  return String(process.env.STRIPE_TAX_ENABLED ?? 'true').toLowerCase() !== 'false';
+}
+
+// Log a single warning when Stripe Tax reports that nothing is being collected
+// (usually a missing origin address or tax registration for this environment).
+let stripeTaxNotCollectingWarned = false;
+
+function roundMoney(value) {
+  return Math.round((Number(value) || 0) * 100) / 100;
+}
+
+function toCents(value) {
+  return Math.max(Math.round((Number(value) || 0) * 100), 0);
+}
+
+// Mirrors the client-side custom product id normalisation so that
+// product-restricted promo codes keep working on the server.
+function normalizePromoProductId(rawId) {
+  if (rawId === null || typeof rawId === 'undefined' || rawId === '') return null;
+  const idStr = String(rawId).trim();
+  const customMatch = idStr.match(/^custom-(\d+)-\d+$/);
+  if (customMatch) return customMatch[1];
+  if (/^custom-\d+$/.test(idStr)) return null;
+  return idStr;
+}
+
+// Build trusted order lines from the server's own view of the cart.
+function buildTrustedOrderLines(items = []) {
+  const list = Array.isArray(items) ? items : [];
+  return list.map((it, idx) => {
+    const unitAmount = Number(it?.discounted_price ?? it?.price ?? 0) || 0;
+    const quantity = Math.max(Number(it?.quantity ?? 1) || 1, 1);
+    const lineTotal = roundMoney(unitAmount * quantity);
+    return {
+      reference: String(it?.sku || it?.product_id || it?.id || `item_${idx}`).slice(0, 100),
+      name: String(it?.product_name || it?.name || 'Custom Product').slice(0, 250),
+      description: it?.sku ? `SKU: ${it.sku}` : undefined,
+      productId: it?.product_id ?? it?.product?.id ?? it?.id ?? null,
+      unitAmount,
+      quantity,
+      lineTotal,
+    };
+  });
+}
+
+// Recompute the money breakdown from cart items + a validated promo record.
+// Never trusts client-submitted subtotal / discount / total values.
+function computeTrustedOrderBreakdown(items = [], promoRecord = null, shippingAmount = 0) {
+  const lines = buildTrustedOrderLines(items);
+  const subtotal = roundMoney(lines.reduce((sum, line) => sum + line.lineTotal, 0));
+
+  let discount = 0;
+  if (promoRecord) {
+    const applicableBase = promoRecord.product_id
+      ? lines
+          .filter((line) => String(normalizePromoProductId(line.productId)) === String(promoRecord.product_id))
+          .reduce((sum, line) => sum + line.lineTotal, 0)
+      : subtotal;
+    const value = Number(promoRecord.value) || 0;
+    if (promoRecord.type === 'percentage') discount = applicableBase * (value / 100);
+    else if (promoRecord.type === 'fixed') discount = value;
+    discount = Math.min(Math.max(discount, 0), applicableBase);
+  }
+
+  return {
+    lines,
+    subtotal,
+    discount: roundMoney(discount),
+    shipping: roundMoney(Math.max(Number(shippingAmount) || 0, 0)),
+  };
+}
+
+// Look up a promo code in the database and confirm it is currently usable.
+async function loadValidPromoRecord(code, { userId = null, productIds = [] } = {}) {
+  if (!code) return null;
+  const conn = await pool.getConnection();
+  try {
+    const [rows] = await conn.query(
+      'SELECT * FROM promo_codes WHERE code = ? AND is_active = 1 LIMIT 1',
+      [String(code).toUpperCase().trim()]
+    );
+    if (rows.length === 0) return null;
+    const promo = rows[0];
+    const now = new Date();
+    if (promo.valid_from && new Date(promo.valid_from) > now) return null;
+    if (promo.valid_until && new Date(promo.valid_until) < now) return null;
+    if (promo.usage_limit !== null && promo.used_count >= promo.usage_limit) return null;
+    if (promo.user_specific && promo.user_id && (!userId || String(userId) !== String(promo.user_id))) return null;
+    if (promo.product_id) {
+      const ids = (Array.isArray(productIds) ? productIds : [])
+        .map(normalizePromoProductId)
+        .filter(Boolean)
+        .map(String);
+      if (!ids.includes(String(promo.product_id))) return null;
+    }
+    return { ...promo, value: Number(promo.value) || 0 };
+  } finally {
+    conn.release();
+  }
+}
+
+// Distribute the discount across product lines (proportional, last line absorbs
+// the rounding remainder) so Stripe Tax is calculated on the discounted base.
+function distributeDiscountAcrossLines(lines, discount) {
+  const totals = lines.map((line) => line.lineTotal);
+  const sum = totals.reduce((acc, value) => acc + value, 0);
+  if (!(discount > 0) || sum <= 0) return totals;
+
+  let remaining = Math.min(discount, sum);
+  return totals.map((lineTotal, idx) => {
+    if (remaining <= 0) return lineTotal;
+    const share = idx === totals.length - 1 ? remaining : roundMoney(discount * (lineTotal / sum));
+    const applied = Math.min(share, lineTotal, remaining);
+    remaining = roundMoney(remaining - applied);
+    return roundMoney(lineTotal - applied);
+  });
+}
+
+function buildStripeTaxAddress(address = {}) {
+  if (!address || typeof address !== 'object') return null;
+  const country = String(address.country || address.countryCode || '').trim().toUpperCase();
+  if (country.length !== 2) return null;
+
+  const out = { country };
+  const line1 = String(address.line1 || address.address || '').trim();
+  if (line1) out.line1 = line1.slice(0, 200);
+  const city = String(address.city || '').trim();
+  if (city) out.city = city.slice(0, 100);
+  const postal = String(address.postal_code || address.zip || address.zip_code || '').trim();
+  if (postal) out.postal_code = postal.slice(0, 20);
+  const state = String(address.state || '').trim();
+  if (state) out.state = state.slice(0, 100);
+  return out;
+}
+
+// Ask Stripe Tax to calculate VAT for a trusted breakdown.
+// Returns { available: false, reason } when Stripe cannot calculate yet.
+async function calculateStripeTaxForBreakdown(breakdown, currency, address) {
+  const taxAddress = buildStripeTaxAddress(address);
+  if (!taxAddress) return { available: false, reason: 'address_required' };
+  if (!stripe) return { available: false, reason: 'stripe_unavailable' };
+  if (!isStripeTaxEnabled()) return { available: false, reason: 'tax_disabled' };
+
+  const discountedLineTotals = distributeDiscountAcrossLines(breakdown.lines, breakdown.discount);
+  const lineItems = breakdown.lines
+    .map((line, idx) => ({
+      amount: toCents(discountedLineTotals[idx]),
+      quantity: 1,
+      // References must be unique across line items.
+      reference: `${String(line.reference || 'item').slice(0, 60)}_${idx}`,
+      tax_behavior: 'exclusive',
+      ...(STRIPE_PRODUCT_TAX_CODE ? { tax_code: STRIPE_PRODUCT_TAX_CODE } : {}),
+    }))
+    .filter((li) => li.amount > 0);
+
+  if (lineItems.length === 0) return { available: false, reason: 'nothing_taxable' };
+
+  const params = {
+    currency: String(currency || 'eur').toLowerCase(),
+    line_items: lineItems,
+    customer_details: { address: taxAddress, address_source: 'shipping' },
+  };
+  if (breakdown.shipping > 0) {
+    params.shipping_cost = {
+      amount: toCents(breakdown.shipping),
+      tax_behavior: 'exclusive',
+      tax_code: STRIPE_SHIPPING_TAX_CODE,
+    };
+  }
+
+  const calculation = await stripe.tax.calculations.create(params);
+  const taxAmount = roundMoney((calculation.tax_amount_exclusive || 0) / 100);
+  const shippingTax = roundMoney((calculation.shipping_cost?.amount_tax || 0) / 100);
+  const taxBreakdown = (calculation.tax_breakdown || []).map((t) => ({
+    amount: roundMoney((t?.amount || 0) / 100),
+    rate: t?.tax_rate_details?.percentage_decimal ?? null,
+    taxType: t?.tax_rate_details?.tax_type ?? null,
+    taxability: t?.taxability_reason ?? null,
+    jurisdiction: t?.jurisdiction?.country ?? null,
+  }));
+
+  const numericRates = taxBreakdown
+    .map((t) => Number(t.rate))
+    .filter((n) => Number.isFinite(n) && n > 0);
+  const taxableBase = roundMoney(breakdown.subtotal - breakdown.discount + breakdown.shipping);
+  let taxRate = null;
+  if (numericRates.length === 1) taxRate = numericRates[0];
+  else if (taxableBase > 0 && taxAmount > 0) taxRate = Math.round((taxAmount / taxableBase) * 10000) / 100;
+
+  const collecting = taxBreakdown.some((t) => t.taxability === 'standard_rated'
+    || t.taxability === 'reduced_rated' || t.taxability === 'zero_rated');
+
+  if (!collecting && !stripeTaxNotCollectingWarned) {
+    stripeTaxNotCollectingWarned = true;
+    console.warn('[stripe-tax] Stripe returned no tax ("not_collecting"). Check that Stripe Tax has an active registration for the destination in THIS environment — test mode and live mode tax registrations are configured separately.');
+  }
+
+  return {
+    available: true,
+    source: 'stripe_tax',
+    currency: String(currency || 'EUR').toUpperCase(),
+    subtotal: breakdown.subtotal,
+    discount: breakdown.discount,
+    shipping: breakdown.shipping,
+    taxAmount,
+    shippingTax,
+    taxRate,
+    collecting,
+    taxBreakdown,
+    total: roundMoney(breakdown.subtotal - breakdown.discount + breakdown.shipping + taxAmount),
+  };
+}
+
+// Extract the authoritative money values from a paid Stripe Checkout Session.
+function extractStripeSessionTotals(session) {
+  const td = session?.total_details || {};
+  const amountSubtotal = typeof session?.amount_subtotal === 'number' ? session.amount_subtotal : null;
+  const amountTotal = typeof session?.amount_total === 'number' ? session.amount_total : null;
+  const shippingCents = Number(td.amount_shipping || 0);
+  const discountCents = Number(td.amount_discount || 0);
+  const taxCents = Number(td.amount_tax || 0);
+  const breakdownTaxes = td?.breakdown?.taxes || [];
+
+  let taxRate = null;
+  const rates = breakdownTaxes
+    .map((t) => Number(t?.rate?.percentage))
+    .filter((n) => Number.isFinite(n) && n > 0);
+  if (rates.length === 1) taxRate = rates[0];
+  else if (rates.length > 1) taxRate = Math.round(rates.reduce((sum, n) => sum + n, 0) * 100) / 100;
+  if (taxRate == null) {
+    const baseCents = (amountSubtotal || 0) - discountCents + shippingCents;
+    taxRate = baseCents > 0 ? Math.round((taxCents / baseCents) * 10000) / 100 : (taxCents === 0 ? 0 : null);
+  }
+
+  return {
+    subtotal: amountSubtotal != null ? roundMoney(amountSubtotal / 100) : null,
+    shipping: roundMoney(shippingCents / 100),
+    discount: roundMoney(discountCents / 100),
+    tax: roundMoney(taxCents / 100),
+    total: amountTotal != null ? roundMoney(amountTotal / 100) : null,
+    taxRate,
+    currency: String(session?.currency || 'eur').toUpperCase(),
+    taxDetails: {
+      source: 'stripe_checkout_session',
+      breakdown: breakdownTaxes.map((t) => ({
+        amount: roundMoney((t?.amount || 0) / 100),
+        rate: t?.rate?.percentage ?? null,
+        taxability_reason: t?.taxability_reason ?? null,
+        country: t?.rate?.country ?? null,
+      })),
+    },
+  };
 }
 
 async function finalizePaidStripeSession(session) {
@@ -7937,7 +8220,7 @@ async function finalizePaidStripeSession(session) {
 
     if (pendingRows.length === 0) {
       const [existingRows] = await connection.query(
-        'SELECT payment_id FROM orders WHERE order_id = ? LIMIT 1',
+        'SELECT payment_id, subtotal, shipping, tax, discount, total, currency, tax_rate FROM orders WHERE order_id = ? LIMIT 1',
         [orderId]
       );
       if (existingRows.length > 0 && existingRows[0].payment_id === paymentId) {
@@ -7945,18 +8228,48 @@ async function finalizePaidStripeSession(session) {
           'paid', 'paid', orderId
         ]);
         await connection.commit();
-        return { orderId, alreadyFinalized: true };
+        const row = existingRows[0];
+        return {
+          orderId,
+          alreadyFinalized: true,
+          totals: {
+            subtotal: Number(row.subtotal || 0),
+            shipping: Number(row.shipping || 0),
+            tax: Number(row.tax || 0),
+            discount: Number(row.discount || 0),
+            total: Number(row.total || 0),
+            currency: String(row.currency || 'EUR').toUpperCase(),
+            taxRate: row.tax_rate != null ? Number(row.tax_rate) : null,
+          },
+        };
       }
       throw new Error('No matching pending checkout was found');
     }
 
     const data = JSON.parse(pendingRows[0].order_data);
     const name = data.name || null;
+
+    // Stripe's paid session is the source of truth for the ordered amounts.
+    const sessionTotals = extractStripeSessionTotals(session);
+    const pendingTotals = data.totals || {};
+    const subtotal = sessionTotals.subtotal != null ? sessionTotals.subtotal : roundMoney(pendingTotals.subtotal || 0);
+    const shipping = sessionTotals.shipping;
+    const discount = sessionTotals.discount;
+    const tax = sessionTotals.tax;
+    const total = sessionTotals.total != null
+      ? sessionTotals.total
+      : roundMoney(subtotal - discount + shipping + tax);
+    const taxRate = sessionTotals.taxRate != null
+      ? sessionTotals.taxRate
+      : (pendingTotals.taxRate != null ? Number(pendingTotals.taxRate) : null);
+    const currency = sessionTotals.currency || String(data.currency || 'EUR').toUpperCase();
+
     await connection.query(
       `INSERT INTO orders (order_id, user_id, customer_name, customer_email, customer_phone, customer_country,
-                           status, payment_method, payment_status, payment_id, subtotal, shipping, total,
-                           currency, shipping_method, shipping_address, customer_info, items, promo_code)
-       VALUES (?, ?, ?, ?, ?, ?, 'paid', 'stripe', 'paid', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                           status, payment_method, payment_status, payment_id, subtotal, shipping, tax, discount,
+                           total, currency, tax_rate, tax_details,
+                           shipping_method, shipping_address, customer_info, items, promo_code)
+       VALUES (?, ?, ?, ?, ?, ?, 'paid', 'stripe', 'paid', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
        ON DUPLICATE KEY UPDATE
          status = IF(payment_id = VALUES(payment_id), 'paid', status),
          payment_status = IF(payment_id = VALUES(payment_id), 'paid', payment_status),
@@ -7964,8 +8277,9 @@ async function finalizePaidStripeSession(session) {
       [
         orderId, data.userId || null, name, data.customer?.email || null,
         data.customer?.phone || null, data.customer?.country || null, paymentId,
-        Number(data.totals?.subtotal || 0), Number(data.totals?.shipping || 0),
-        Number(data.totals?.total || 0), (data.currency || 'EUR').toUpperCase(),
+        subtotal, shipping, tax, discount, total, currency,
+        taxRate != null ? taxRate : null,
+        sessionTotals.taxDetails ? JSON.stringify(sessionTotals.taxDetails) : null,
         data.shippingMethod || null,
         data.shippingAddress ? JSON.stringify(data.shippingAddress) : null,
         data.customer ? JSON.stringify(data.customer) : null,
@@ -7984,7 +8298,10 @@ async function finalizePaidStripeSession(session) {
 
     await connection.query('DELETE FROM stripe_pending_checkouts WHERE order_id = ?', [orderId]);
     await connection.commit();
-    return { orderId };
+    return {
+      orderId,
+      totals: { subtotal, shipping, tax, discount, total, currency, taxRate },
+    };
   } catch (error) {
     try { await connection.rollback(); } catch (_) {}
     throw error;
@@ -8042,7 +8359,7 @@ app.post('/api/confirm-checkout-session', async (req, res) => {
     }
 
     const result = await finalizePaidStripeSession(session);
-    res.json({ success: true, orderId: result.orderId });
+    res.json({ success: true, orderId: result.orderId, totals: result.totals });
   } catch (error) {
     console.error('Confirm Stripe checkout error:', error);
     res.status(500).json({ success: false, message: 'Unable to confirm payment' });
@@ -8204,42 +8521,13 @@ app.put('/api/orders/:orderId/estimated-delivery', requireAdminAuth, async (req,
   }
 });
 
-app.post('/api/create-checkout-session', async (req, res) => {
-  let conn;
+// Preview the VAT that Stripe Tax would apply for the current cart, discount,
+// shipping and customer address. Used by the website order summary.
+app.post('/api/calculate-tax', async (req, res) => {
   try {
-    const { items, currency, customer, totals, shippingMethod, shipping, successUrl, cancelUrl } = req.body || {};
-    const total = Number((totals && totals.total != null) ? totals.total : (calculateItemsMerchandiseTotal(items) + Number(shipping || 0))) || 0;
-    if (!stripe) {
-      return res.status(503).json({ success: false, message: 'Stripe payments are unavailable' });
-    }
+    const { items, currency, address, customer, shipping, promoCode } = req.body || {};
+    const currUpper = String(currency || 'EUR').toUpperCase();
 
-    const lineItems = (items || []).map(it => {
-      const unitAmount = Math.round(Number(it?.discounted_price ?? it?.price ?? 0) * 100);
-      const qty = Number(it?.quantity ?? 1) || 1;
-      return {
-        price_data: {
-          currency: (currency || 'EUR').toLowerCase(),
-          product_data: {
-            name: it?.product_name || it?.name || 'Custom Product',
-            description: it?.sku ? `SKU: ${it.sku}` : undefined,
-          },
-          unit_amount: Math.max(unitAmount, 0),
-        },
-        quantity: qty,
-      };
-    });
-    if (Number(shipping || 0) > 0) {
-      lineItems.push({
-        price_data: {
-          currency: (currency || 'EUR').toLowerCase(),
-          product_data: { name: 'Shipping & Handling' },
-          unit_amount: Math.round(Number(shipping) * 100),
-        },
-        quantity: 1,
-      });
-    }
-
-    const orderId = `ORD-${Date.now()}-${Math.random().toString(36).slice(2, 7).toUpperCase()}`;
     let userId = null;
     try {
       const authHeader = req.headers.authorization || req.headers.Authorization || '';
@@ -8249,7 +8537,109 @@ app.post('/api/create-checkout-session', async (req, res) => {
       }
     } catch (_) {}
 
-    const session = await stripe.checkout.sessions.create({
+    // Recompute the money values from trusted server data (never trust the client).
+    const productIds = (items || []).map((it) => it?.product_id ?? it?.product?.id ?? it?.id);
+    const promoRecord = promoCode ? await loadValidPromoRecord(promoCode, { userId, productIds }) : null;
+    const breakdown = computeTrustedOrderBreakdown(items, promoRecord, Number(shipping) || 0);
+
+    const base = {
+      success: true,
+      currency: currUpper,
+      subtotal: breakdown.subtotal, // VAT exclusive
+      discount: breakdown.discount,
+      shipping: breakdown.shipping,
+    };
+
+    if (!breakdown.lines.length) {
+      return res.json({ ...base, available: false, reason: 'empty_cart' });
+    }
+
+    const result = await calculateStripeTaxForBreakdown(breakdown, currUpper, address || customer || {});
+    return res.json({ ...base, ...result });
+  } catch (error) {
+    console.error('Calculate tax error:', error);
+    res.status(500).json({
+      success: false,
+      available: false,
+      reason: 'calculation_failed',
+      message: 'Unable to calculate tax',
+    });
+  }
+});
+
+app.post('/api/create-checkout-session', async (req, res) => {
+  let conn;
+  try {
+    if (!stripe) {
+      return res.status(503).json({ success: false, message: 'Stripe payments are unavailable' });
+    }
+
+    const { items, currency, customer, shippingMethod, shipping, successUrl, cancelUrl, promoCode } = req.body || {};
+    const currUpper = String(currency || 'EUR').toUpperCase();
+    const currLower = currUpper.toLowerCase();
+
+    let userId = null;
+    try {
+      const authHeader = req.headers.authorization || req.headers.Authorization || '';
+      if (authHeader.startsWith('Bearer ')) {
+        const decoded = jwt.verify(authHeader.slice(7), JWT_SECRET);
+        if (decoded.type === 'user') userId = decoded.userId;
+      }
+    } catch (_) {}
+
+    // Recompute the money values from trusted server data (never trust the client).
+    const productIds = (items || []).map((it) => it?.product_id ?? it?.product?.id ?? it?.id);
+    const promoRecord = promoCode ? await loadValidPromoRecord(promoCode, { userId, productIds }) : null;
+    const breakdown = computeTrustedOrderBreakdown(items, promoRecord, Number(shipping) || 0);
+
+    if (!breakdown.lines.length) {
+      return res.status(400).json({ success: false, message: 'Your cart is empty' });
+    }
+
+    const orderId = `ORD-${Date.now()}-${Math.random().toString(36).slice(2, 7).toUpperCase()}`;
+
+    // Dynamic, VAT-exclusive product prices (no Stripe Product Catalog required).
+    const lineItems = breakdown.lines.map((line) => ({
+      price_data: {
+        currency: currLower,
+        product_data: {
+          name: line.name,
+          description: line.description,
+          ...(STRIPE_PRODUCT_TAX_CODE ? { tax_code: STRIPE_PRODUCT_TAX_CODE } : {}),
+        },
+        unit_amount: toCents(line.unitAmount),
+        tax_behavior: 'exclusive',
+      },
+      quantity: line.quantity,
+    }));
+
+    // Apply the validated promo discount through a one-off Stripe coupon so Stripe
+    // Tax is calculated on the discounted base and the Checkout Session stays the
+    // single source of truth for discount / subtotal / tax / total.
+    const discounts = [];
+    if (breakdown.discount > 0) {
+      const subtotalCents = toCents(breakdown.subtotal);
+      const discountCents = Math.min(toCents(breakdown.discount), subtotalCents);
+      if (discountCents > 0 && subtotalCents > 0) {
+        try {
+          const coupon = await stripe.coupons.create(
+            {
+              amount_off: discountCents,
+              currency: currLower,
+              duration: 'once',
+              name: `Discount${promoRecord?.code ? ` (${promoRecord.code})` : ''}`.slice(0, 40),
+              metadata: { source: 'yokebud_promo', code: String(promoRecord?.code || '') },
+            },
+            { idempotencyKey: `yokebud-promo-${orderId}` }
+          );
+          discounts.push({ coupon: coupon.id });
+        } catch (couponErr) {
+          console.warn('Stripe promo coupon creation failed:', couponErr.message);
+        }
+      }
+    }
+
+    const sessionParams = {
       payment_method_types: ['card'],
       mode: 'payment',
       line_items: lineItems,
@@ -8260,11 +8650,36 @@ app.post('/api/create-checkout-session', async (req, res) => {
         user_id: userId || '',
         customer_email: customer?.email || '',
         shipping_method: shippingMethod || '',
-        promo_code: req.body?.promoCode || '',
+        promo_code: promoRecord?.code || '',
         items_count: String((items || []).length),
       },
       customer_email: customer?.email || undefined,
-    });
+      billing_address_collection: 'required',
+    };
+
+    if (discounts.length) sessionParams.discounts = discounts;
+
+    // Stripe Tax calculates the VAT from the customer's address, product tax codes
+    // and shipping. Never hardcode a VAT rate.
+    if (isStripeTaxEnabled()) {
+      sessionParams.automatic_tax = { enabled: true };
+      sessionParams.shipping_address_collection = { allowed_countries: STRIPE_ALLOWED_SHIPPING_COUNTRIES };
+    }
+
+    // Shipping is a VAT-exclusive shipping option so Stripe Tax also taxes it.
+    if (breakdown.shipping > 0) {
+      sessionParams.shipping_options = [{
+        shipping_rate_data: {
+          type: 'fixed_amount',
+          display_name: shippingMethod || 'Shipping',
+          fixed_amount: { amount: toCents(breakdown.shipping), currency: currLower },
+          tax_behavior: 'exclusive',
+          tax_code: STRIPE_SHIPPING_TAX_CODE,
+        },
+      }];
+    }
+
+    const session = await stripe.checkout.sessions.create(sessionParams);
 
     conn = await pool.getConnection();
     await ensurePendingStripeCheckoutsSchema(conn);
@@ -8278,6 +8693,18 @@ app.post('/api/create-checkout-session', async (req, res) => {
       country: customer?.country || null,
       phone: customer?.phone || null,
     } : null;
+
+    // Persist trusted, server-recalculated amounts. VAT is added by Stripe Tax at
+    // payment time and read back from the paid session when finalizing the order.
+    const trustedTotals = {
+      subtotal: breakdown.subtotal, // VAT exclusive
+      discount: breakdown.discount,
+      shipping: breakdown.shipping,
+      tax: 0,
+      total: roundMoney(breakdown.subtotal - breakdown.discount + breakdown.shipping),
+      currency: currUpper,
+    };
+
     await conn.query(
       `INSERT INTO stripe_pending_checkouts (order_id, session_id, order_data)
        VALUES (?, ?, ?)`,
@@ -8288,16 +8715,17 @@ app.post('/api/create-checkout-session', async (req, res) => {
           userId,
           name,
           customer: customer || null,
-          totals: { ...(totals || {}), total },
-          currency: currency || 'EUR',
+          totals: trustedTotals,
+          currency: currUpper,
           shippingMethod: shippingMethod || null,
           shippingAddress,
           items: items || [],
-          promoCode: req.body?.promoCode || null,
+          promoCode: promoRecord?.code || null,
         }),
       ]
     );
     conn.release();
+    conn = null;
     res.json({ success: true, url: session.url, orderId });
   } catch (err) {
     if (conn) { try { conn.release(); } catch (_) {} }
@@ -8321,7 +8749,7 @@ app.post('/api/checkout', (req, res) => {
         return res.status(409).json({ success: false, message: 'Payment has not been completed' });
       }
       const result = await finalizePaidStripeSession(session);
-      return res.json({ success: true, orderId: result.orderId });
+      return res.json({ success: true, orderId: result.orderId, totals: result.totals });
     })
     .catch((error) => {
       console.error('Legacy Stripe checkout confirmation error:', error);
