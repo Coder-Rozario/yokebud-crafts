@@ -1103,7 +1103,7 @@ const { exec } = require('child_process');
 
 // Public site URL for SEO
 const PUBLIC_SITE_URL = process.env.PUBLIC_SITE_URL || 'https://www.yokebud.fi';
-const PUBLIC_API_BASE = process.env.PUBLIC_API_BASE || 'http://localhost:5000';
+const PUBLIC_API_BASE = process.env.PUBLIC_API_BASE || 'https://api.yokebud.fi';
 
 const productSocialSeo = (() => {
   const DEFAULT_OG_IMAGE = `${PUBLIC_SITE_URL}/LOGO.png`;
@@ -8080,6 +8080,65 @@ function buildStripeTaxAddress(address = {}) {
   return out;
 }
 
+// Build a Stripe `shipping` object from the address entered on our own checkout
+// page. Stripe Checkout only prefills its shipping fields from a Customer's saved
+// shipping address, so this is what makes the Stripe page follow our form.
+function buildStripeShipping(shippingAddress = {}) {
+  if (!shippingAddress || typeof shippingAddress !== 'object') return null;
+  const country = String(shippingAddress.country || '').trim().toUpperCase();
+  if (country.length !== 2) return null;
+  const name = String(shippingAddress.name || '').trim();
+  if (!name) return null;
+
+  const address = { country };
+  const line1 = String(shippingAddress.line1 || '').trim();
+  if (line1) address.line1 = line1.slice(0, 200);
+  const line2 = String(shippingAddress.line2 || '').trim();
+  if (line2) address.line2 = line2.slice(0, 200);
+  const city = String(shippingAddress.city || '').trim();
+  if (city) address.city = city.slice(0, 100);
+  const state = String(shippingAddress.state || '').trim();
+  if (state) address.state = state.slice(0, 100);
+  const postal = String(shippingAddress.postal_code || shippingAddress.zip || '').trim();
+  if (postal) address.postal_code = postal.slice(0, 20);
+
+  const shipping = { name: name.slice(0, 200), address };
+  const phone = String(shippingAddress.phone || '').trim();
+  if (phone) shipping.phone = phone.slice(0, 30);
+  return shipping;
+}
+
+// Reuse the Stripe Customer for this email when one exists, otherwise create it,
+// and store the shipping address so Checkout prefills the same country/address.
+async function resolveStripeCustomerForShipping(email, name, shipping) {
+  if (!stripe) return null;
+  const cleanEmail = String(email || '').trim().toLowerCase();
+  if (!cleanEmail && !shipping) return null;
+
+  const payload = {};
+  if (cleanEmail) payload.email = cleanEmail;
+  if (name) payload.name = String(name).slice(0, 200);
+  if (shipping) payload.shipping = shipping;
+  if (!Object.keys(payload).length) return null;
+
+  try {
+    let customerId = null;
+    if (cleanEmail) {
+      const existing = await stripe.customers.list({ email: cleanEmail, limit: 1 });
+      if (existing && existing.data && existing.data.length) customerId = existing.data[0].id;
+    }
+    if (customerId) {
+      await stripe.customers.update(customerId, payload);
+      return customerId;
+    }
+    const created = await stripe.customers.create(payload);
+    return created.id;
+  } catch (err) {
+    console.warn('Stripe customer prefill skipped:', err.message);
+    return null;
+  }
+}
+
 // Ask Stripe Tax to calculate VAT for a trusted breakdown.
 // Returns { available: false, reason } when Stripe cannot calculate yet.
 async function calculateStripeTaxForBreakdown(breakdown, currency, address) {
@@ -8574,7 +8633,7 @@ app.post('/api/create-checkout-session', async (req, res) => {
       return res.status(503).json({ success: false, message: 'Stripe payments are unavailable' });
     }
 
-    const { items, currency, customer, shippingMethod, shipping, successUrl, cancelUrl, promoCode } = req.body || {};
+    const { items, currency, customer, shippingMethod, shipping, successUrl, cancelUrl, promoCode, shippingAddress: shippingAddressInput } = req.body || {};
     const currUpper = String(currency || 'EUR').toUpperCase();
     const currLower = currUpper.toLowerCase();
 
@@ -8639,6 +8698,17 @@ app.post('/api/create-checkout-session', async (req, res) => {
       }
     }
 
+    // Prefill the customer's shipping address on Stripe Checkout so the country,
+    // address and VAT match what the customer entered on our own checkout page.
+    // (Stripe Checkout ignores IP/locale defaults when the Customer has a shipping
+    // address that is supported by shipping_address_collection.)
+    const customerFullName = [customer?.firstName, customer?.lastName].filter(Boolean).join(' ') || customer?.name || '';
+    const stripeShipping = buildStripeShipping(shippingAddressInput);
+    let stripeCustomerId = null;
+    if (isStripeTaxEnabled() && (stripeShipping || customer?.email)) {
+      stripeCustomerId = await resolveStripeCustomerForShipping(customer?.email, customerFullName, stripeShipping);
+    }
+
     const sessionParams = {
       payment_method_types: ['card'],
       mode: 'payment',
@@ -8653,7 +8723,9 @@ app.post('/api/create-checkout-session', async (req, res) => {
         promo_code: promoRecord?.code || '',
         items_count: String((items || []).length),
       },
-      customer_email: customer?.email || undefined,
+      ...(stripeCustomerId
+        ? { customer: stripeCustomerId, customer_update: { shipping: 'auto' } }
+        : { customer_email: customer?.email || undefined }),
       billing_address_collection: 'required',
     };
 
