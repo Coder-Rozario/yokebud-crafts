@@ -8,6 +8,7 @@ const axios = require('axios');
 const cors = require('cors');
 const cookieParser = require('cookie-parser');
 const fileUpload = require('express-fileupload');
+const rateLimit = require('express-rate-limit');
 const { v4: uuidv4 } = require('uuid');
 const cloudinary = require('cloudinary').v2;
 const fs = require('fs');
@@ -19,14 +20,43 @@ const crypto = require('crypto');
 const path = require('path');
 
 const app = express();
+// Render (and most PaaS) terminate TLS at a reverse proxy; trust exactly one hop so
+// req.ip / req.protocol / secure cookies resolve correctly in production.
+app.set('trust proxy', 1);
+
+// Browser origins allowed to make credentialed requests. Override with CORS_ALLOWED_ORIGINS (comma separated).
+const ALLOWED_ORIGINS = (
+  process.env.CORS_ALLOWED_ORIGINS
+    ? process.env.CORS_ALLOWED_ORIGINS.split(',')
+    : [
+        'https://www.yokebud.fi',
+        'https://yokebud.fi',
+        'https://api.yokebud.fi',
+        'http://localhost:5173',
+        'http://localhost:3000',
+        'http://localhost:5000',
+      ]
+)
+  .map((origin) => origin.trim())
+  .filter(Boolean);
+const isOriginAllowed = (origin) => !origin || ALLOWED_ORIGINS.includes(origin);
+
 // Serve static files (e.g. sitemap.xsl) from Backend/public
 app.use(express.static(path.join(__dirname, 'public')));
 const server = http.createServer(app);
 const io = socketIo(server, {
   cors: {
-    origin: "*",
+    origin: ALLOWED_ORIGINS,
     methods: ["GET", "POST"]
   }
+});
+
+// Last-resort safety net: log unexpected errors instead of letting the process die silently.
+process.on('unhandledRejection', (reason) => {
+  console.error('[unhandledRejection]', reason);
+});
+process.on('uncaughtException', (error) => {
+  console.error('[uncaughtException]', error);
 });
 
 // Application build/version metadata (used by frontend to detect updates)
@@ -77,7 +107,10 @@ app.use((req, res, next) => {
 
 // Middleware
 app.use(compression());
-app.use(cors({ origin: true, credentials: true }));
+app.use(cors({
+  origin: (origin, callback) => callback(null, isOriginAllowed(origin)),
+  credentials: true,
+}));
 
 // Cache static assets
 app.use('/uploads', express.static('uploads', {
@@ -118,6 +151,20 @@ app.use(fileUpload({
   abortOnLimit: true,
   useTempFiles: true
 }));
+
+// Rate limiters for abuse-prone endpoints (OTP delivery, public forms, promo validation).
+const createLimiter = (max) =>
+  rateLimit({
+    windowMs: 15 * 60 * 1000,
+    max,
+    standardHeaders: true,
+    legacyHeaders: false,
+    message: { error: 'Too many requests, please try again later.' },
+  });
+const otpSendLimiter = createLimiter(8);
+const otpVerifyLimiter = createLimiter(30);
+const formLimiter = createLimiter(20);
+
 const toSlug = (str) => {
   try {
     return String(str || '')
@@ -6792,7 +6839,7 @@ async function createAdminOtpAttempt(ip) {
 }
 
 // 1. Admin: Generate OTP – only DB insert (no email)
-app.post('/api/admin/send-otp', async (req, res) => {
+app.post('/api/admin/send-otp', otpSendLimiter, async (req, res) => {
   try {
     const rawIp = req.headers['x-forwarded-for'] || req.socket.remoteAddress || '';
     const ip = Array.isArray(rawIp) ? rawIp[0] : String(rawIp).split(',')[0].trim();
@@ -6822,7 +6869,7 @@ app.post('/api/admin/send-otp', async (req, res) => {
 });
 
 // 1.b Admin: Send email for latest OTP (separate endpoint, DB‑centric)
-app.post('/api/admin/send-otp-email', async (req, res) => {
+app.post('/api/admin/send-otp-email', otpSendLimiter, async (req, res) => {
   let connection;
   try {
     const adminEmail = 'yokebud@gmail.com';
@@ -6890,7 +6937,7 @@ app.post('/api/admin/send-otp-email', async (req, res) => {
 });
 
 // 2. Admin: Verify OTP Route (Checks the LATEST OTP)
-app.post('/api/admin/verify-otp', async (req, res) => {
+app.post('/api/admin/verify-otp', otpVerifyLimiter, async (req, res) => {
   let connection;
   try {
     const { otp } = req.body;
@@ -7586,7 +7633,7 @@ app.post('/api/user/auth/firebase-google', async (req, res) => {
   }
 });
 
-app.post('/api/user/login/send-otp', async (req, res) => {
+app.post('/api/user/login/send-otp', otpSendLimiter, async (req, res) => {
   let conn;
   try {
     const { email } = req.body || {};
@@ -7624,7 +7671,7 @@ app.post('/api/user/login/send-otp', async (req, res) => {
   }
 });
 
-app.post('/api/user/register/send-otp', async (req, res) => {
+app.post('/api/user/register/send-otp', otpSendLimiter, async (req, res) => {
   let conn;
   try {
     const { email } = req.body || {};
@@ -7663,7 +7710,7 @@ app.post('/api/user/register/send-otp', async (req, res) => {
   }
 });
 
-app.post('/api/user/login/verify-otp', async (req, res) => {
+app.post('/api/user/login/verify-otp', otpVerifyLimiter, async (req, res) => {
   let conn;
   try {
     const { email, otp } = req.body || {};
@@ -7744,7 +7791,7 @@ app.post('/api/user/login/verify-otp', async (req, res) => {
   }
 });
 
-app.post('/api/user/register/verify-otp', async (req, res) => {
+app.post('/api/user/register/verify-otp', otpVerifyLimiter, async (req, res) => {
   let conn;
   try {
     const { email, otp } = req.body || {};
@@ -9062,7 +9109,7 @@ app.post('/api/checkout', (req, res) => {
 // ==================== MESSAGE HANDLING ====================
 
 // Contact form submission
-app.post('/api/contact', async (req, res) => {
+app.post('/api/contact', formLimiter, async (req, res) => {
   try {
     const { name, email, whatsapp, message } = req.body;
 
@@ -9144,7 +9191,7 @@ const sendThisWeeksNewsletterToSubscriber = async (email, subscriptionToken) => 
 };
 
 // Subscribe to newsletter endpoint
-app.post('/api/subscribe', async (req, res) => {
+app.post('/api/subscribe', formLimiter, async (req, res) => {
   let connection;
   let emailSaved = false;
   try {
@@ -11126,7 +11173,7 @@ app.delete('/api/admin/promo-codes/:id', requireAdminAuth, async (req, res) => {
 });
 
 // POST /api/promo-codes/validate — validate a promo code at checkout
-app.post('/api/promo-codes/validate', async (req, res) => {
+app.post('/api/promo-codes/validate', formLimiter, async (req, res) => {
   let conn;
   try {
     const { code, productIds, userId } = req.body;
