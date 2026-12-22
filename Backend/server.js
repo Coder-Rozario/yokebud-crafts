@@ -12094,6 +12094,1158 @@ app.get('/share*', async (req, res) => {
   }
 });
 
+
+// ==================== INQUIRY CHAT SYSTEM (merged from git master) ====================
+// Update admin_unread_count endpoint
+app.put('/api/inquiries/:inquiryId/admin-unread', async (req, res) => {
+  let connection;
+  try {
+    const { inquiryId } = req.params;
+    const { admin_unread_count } = req.body;
+
+    connection = await pool.getConnection();
+
+    await connection.query(
+      'UPDATE inquiry_conversations SET admin_unread_count = ?, updated_at = NOW() WHERE id = ?',
+      [admin_unread_count, inquiryId]
+    );
+
+    connection.release();
+
+    res.json({
+      success: true,
+      message: 'Admin unread count updated successfully'
+    });
+  } catch (error) {
+    console.error('Error updating admin unread count:', error);
+    if (connection) connection.release();
+    res.status(500).json({
+      success: false,
+      message: 'Failed to update admin unread count'
+    });
+  }
+});
+// ==================== ENHANCED API ENDPOINTS ====================
+
+// Mark messages as read with user type support
+app.put('/api/inquiries/:inquiryId/messages/read', async (req, res) => {
+  let connection;
+  try {
+    const { inquiryId } = req.params;
+    const { userId, userType } = req.body;
+
+    connection = await pool.getConnection();
+
+    // Get current inquiry
+    const [inquiries] = await connection.query(
+      'SELECT * FROM inquiry_conversations WHERE id = ?',
+      [inquiryId]
+    );
+
+    if (inquiries.length === 0) {
+      connection.release();
+      return res.status(404).json({
+        success: false,
+        message: 'Inquiry not found'
+      });
+    }
+
+    const inquiry = inquiries[0];
+    const currentMessages = JSON.parse(inquiry.messages || '[]');
+
+    // Mark messages as read based on user type
+    const updatedMessages = currentMessages.map(msg => {
+      if (userType === 'user' && msg.sender_type === 'admin') {
+        return { ...msg, is_read: true };
+      } else if (userType === 'admin' && msg.sender_type === 'user') {
+        return { ...msg, is_read: true };
+      }
+      return msg;
+    });
+
+    // Calculate new unread counts
+    let newUnreadCount = inquiry.unread_count || 0;
+    let newAdminUnreadCount = inquiry.admin_unread_count || 0;
+    let hasNewMessage = inquiry.has_new_message;
+
+    if (userType === 'user') {
+      newUnreadCount = 0;
+    } else if (userType === 'admin') {
+      newAdminUnreadCount = 0;
+    }
+
+    hasNewMessage = newUnreadCount > 0 || newAdminUnreadCount > 0;
+
+    // Update inquiry in database
+    await connection.query(
+      'UPDATE inquiry_conversations SET messages = ?, unread_count = ?, admin_unread_count = ?, has_new_message = ?, updated_at = NOW() WHERE id = ?',
+      [JSON.stringify(updatedMessages), newUnreadCount, newAdminUnreadCount, hasNewMessage, inquiryId]
+    );
+
+    connection.release();
+
+    // Emit real-time update
+    io.to(inquiryId).emit('messages_read', {
+      inquiryId: inquiryId,
+      userType: userType,
+      newUnreadCount: newUnreadCount,
+      newAdminUnreadCount: newAdminUnreadCount,
+      hasNewMessage: hasNewMessage
+    });
+
+    res.json({
+      success: true,
+      message: 'Messages marked as read',
+      newUnreadCount: newUnreadCount,
+      newAdminUnreadCount: newAdminUnreadCount,
+      hasNewMessage: hasNewMessage
+    });
+  } catch (error) {
+    console.error('Error marking messages as read:', error);
+    if (connection) connection.release();
+    res.status(500).json({
+      success: false,
+      message: 'Failed to mark messages as read: ' + error.message
+    });
+  }
+});
+// ==================== ENHANCED SOCKET.IO WITH PERSISTENT UNREAD COUNT ====================
+
+const connectedUsers = new Map();
+
+io.on('connection', (socket) => {
+  console.log('User connected:', socket.id);
+
+  // User joins with their user ID
+  socket.on('user_join', (userId) => {
+    connectedUsers.set(socket.id, { userId, type: 'user' });
+    console.log(`User ${userId} connected with socket ${socket.id}`);
+  });
+
+  // Admin joins inquiry room
+  socket.on('join_inquiry', (inquiryId) => {
+    socket.join(inquiryId);
+    connectedUsers.set(socket.id, { inquiryId, type: 'admin' });
+    console.log(`Admin ${socket.id} joined room: ${inquiryId}`);
+  });
+
+  // User joins their personal room for notifications
+  socket.on('join_user_room', (userId) => {
+    socket.join(`user_${userId}`);
+    console.log(`User ${userId} joined personal notification room`);
+  });
+
+  // Handle new message with PERSISTENT UNREAD COUNT
+  socket.on('send_message', async (data) => {
+    try {
+      const { inquiryId, message, senderType, files = [], temporaryId } = data;
+
+      console.log('Received message via socket:', { inquiryId, message, senderType, temporaryId });
+
+      const connection = await pool.getConnection();
+
+      // Get current inquiry with unread_count
+      const [inquiries] = await connection.query(
+        'SELECT * FROM inquiry_conversations WHERE id = ?',
+        [inquiryId]
+      );
+
+      if (inquiries.length === 0) {
+        connection.release();
+        socket.emit('message_error', { error: 'Inquiry not found', temporaryId });
+        return;
+      }
+
+      const inquiry = inquiries[0];
+      const currentMessages = JSON.parse(inquiry.messages || '[]');
+
+      // Duplicate check: block identical content from same sender within 60s
+      const lastMsg = currentMessages[currentMessages.length - 1];
+      const isDup = lastMsg && lastMsg.sender_type === senderType &&
+        (String(lastMsg.message || '').trim() === String(message || '').trim()) &&
+        (Math.abs(new Date(lastMsg.timestamp).getTime() - Date.now()) < 60000);
+      if (isDup) {
+        connection.release();
+        socket.emit('message_error', { error: 'Duplicate message detected', temporaryId, duplicate: true });
+        return;
+      }
+
+      // Create new message
+      const newMessage = {
+        id: uuidv4(),
+        sender_type: senderType,
+        message: message,
+        files: files,
+        timestamp: new Date().toISOString(),
+        is_read: senderType === 'admin',
+        status: 'delivered'
+      };
+
+      // Add to messages array
+      currentMessages.push(newMessage);
+
+      // Calculate new unread count - CRITICAL: Only increment for admin messages
+      let newUnreadCount = inquiry.unread_count || 0;
+      if (senderType === 'admin') {
+        newUnreadCount += 1; // Increment unread count for new admin messages
+      }
+
+      console.log(`Unread count update - Before: ${inquiry.unread_count}, After: ${newUnreadCount}, Sender: ${senderType}`);
+
+      // Update inquiry in database with new unread count
+      await connection.query(
+        `UPDATE inquiry_conversations SET 
+          messages = ?, 
+          last_activity = NOW(),
+          updated_at = NOW(),
+          unread_count = ?,
+          status = CASE 
+            WHEN status = 'new' AND ? = 'admin' THEN 'processing'
+            WHEN status = 'new' AND ? = 'user' THEN 'pending'
+            ELSE status
+          END
+         WHERE id = ?`,
+        [JSON.stringify(currentMessages), newUnreadCount, senderType, senderType, inquiryId]
+      );
+
+      connection.release();
+
+      // Emit message to all clients in the room
+      io.to(inquiryId).emit('new_message', {
+        ...newMessage,
+        inquiryId: inquiryId,
+        temporaryId: temporaryId
+      });
+
+      // Send confirmation back to sender
+      socket.emit('message_sent', {
+        success: true,
+        message: newMessage,
+        temporaryId: temporaryId
+      });
+
+      // REAL-TIME NOTIFICATION: Notify user about new admin message
+      if (senderType === 'admin') {
+        // Emit to user's personal room
+        io.to(`user_${inquiry.user_id}`).emit('new_admin_message', {
+          type: 'new_message',
+          inquiryId: inquiryId,
+          message: message,
+          inquiryNumber: inquiry.inquiry_number,
+          productName: JSON.parse(inquiry.product_data).product_name,
+          unreadCount: newUnreadCount,
+          timestamp: new Date().toISOString()
+        });
+
+        // Also emit global notification for navbar with PERSISTENT count
+        io.to(`user_${inquiry.user_id}`).emit('unread_count_update', {
+          userId: inquiry.user_id,
+          totalUnread: newUnreadCount
+        });
+
+        console.log(`Notification sent to user ${inquiry.user_id} for new admin message, unread count: ${newUnreadCount}`);
+        try { await sendInquiryNotification(inquiry, message, 'admin'); } catch (e) { console.error('Inquiry email error:', e); }
+      }
+
+      console.log('Message saved and broadcasted:', newMessage.id);
+
+    } catch (error) {
+      console.error('Socket message error:', error);
+      socket.emit('message_error', {
+        error: 'Failed to send message',
+        temporaryId: data.temporaryId
+      });
+    }
+  });
+
+  // Handle message read status with PERSISTENT unread count update
+  socket.on('mark_messages_read', async (data) => {
+    try {
+      const { inquiryId, messageIds, userId } = data;
+      const connection = await pool.getConnection();
+
+      // Get current inquiry
+      const [inquiries] = await connection.query(
+        'SELECT messages, user_id, unread_count FROM inquiry_conversations WHERE id = ?',
+        [inquiryId]
+      );
+
+      if (inquiries.length > 0) {
+        const inquiry = inquiries[0];
+        const currentMessages = JSON.parse(inquiry.messages || '[]');
+
+        // Mark messages as read and update status
+        const updatedMessages = currentMessages.map(msg => {
+          if (messageIds.includes(msg.id) || (messageIds.length === 0 && msg.sender_type === 'admin')) {
+            return { ...msg, is_read: true, status: 'read' };
+          }
+          return msg;
+        });
+
+        // Calculate EXACT unread count - only unread admin messages
+        const newUnreadCount = updatedMessages.filter(msg =>
+          msg.sender_type === 'admin' && !msg.is_read
+        ).length;
+
+        console.log(`Marking messages read - Before: ${inquiry.unread_count}, After: ${newUnreadCount}`);
+
+        // Update in database with exact count
+        await connection.query(
+          'UPDATE inquiry_conversations SET messages = ?, unread_count = ?, updated_at = NOW() WHERE id = ?',
+          [JSON.stringify(updatedMessages), newUnreadCount, inquiryId]
+        );
+
+        connection.release();
+
+        // Notify all clients in the room
+        io.to(inquiryId).emit('messages_read', {
+          inquiryId: inquiryId,
+          messageIds: messageIds.length === 0 ?
+            currentMessages.filter(msg => msg.sender_type === 'admin').map(msg => msg.id) :
+            messageIds,
+          newUnreadCount: newUnreadCount
+        });
+
+        // Update navbar notification for user with PERSISTENT count
+        if (userId) {
+          // Get total unread count for user from database
+          const [userInquiries] = await connection.query(
+            'SELECT SUM(unread_count) as total_unread FROM inquiry_conversations WHERE user_id = ?',
+            [userId]
+          );
+
+          const totalUnread = userInquiries[0].total_unread || 0;
+
+          io.to(`user_${userId}`).emit('unread_count_update', {
+            userId: userId,
+            totalUnread: totalUnread
+          });
+
+          console.log(`Total unread count for user ${userId}: ${totalUnread}`);
+        }
+      }
+    } catch (error) {
+      console.error('Error marking messages as read:', error);
+    }
+  });
+
+  // Mark all messages as read for a user - PERSISTENT VERSION
+  socket.on('mark_all_messages_read', async (data) => {
+    try {
+      const { userId } = data;
+      const connection = await pool.getConnection();
+
+      // Get all user inquiries
+      const [inquiries] = await connection.query(
+        'SELECT * FROM inquiry_conversations WHERE user_id = ?',
+        [userId]
+      );
+
+      for (const inquiry of inquiries) {
+        const currentMessages = JSON.parse(inquiry.messages || '[]');
+        const updatedMessages = currentMessages.map(msg => ({
+          ...msg,
+          is_read: msg.sender_type === 'admin' ? true : msg.is_read
+        }));
+
+        // Set unread_count to 0 for this inquiry
+        await connection.query(
+          'UPDATE inquiry_conversations SET messages = ?, unread_count = 0, updated_at = NOW() WHERE id = ?',
+          [JSON.stringify(updatedMessages), inquiry.id]
+        );
+
+        // Emit to inquiry room that messages are read
+        io.to(inquiry.id).emit('messages_read', {
+          inquiryId: inquiry.id,
+          messageIds: currentMessages.filter(msg => msg.sender_type === 'admin').map(msg => msg.id),
+          newUnreadCount: 0
+        });
+      }
+
+      // Emit notification update for navbar
+      io.to(`user_${userId}`).emit('unread_count_update', {
+        userId: userId,
+        totalUnread: 0
+      });
+
+      connection.release();
+
+      console.log(`All messages marked as read for user ${userId}`);
+    } catch (error) {
+      console.error('Socket error marking all messages read:', error);
+    }
+  });
+
+  // Get real-time unread count when user connects - FROM DATABASE
+  socket.on('get_unread_count', async (data) => {
+    try {
+      const { userId } = data;
+      const connection = await pool.getConnection();
+
+      const [result] = await connection.query(
+        'SELECT SUM(unread_count) as total_unread FROM inquiry_conversations WHERE user_id = ?',
+        [userId]
+      );
+
+      const totalUnread = result[0].total_unread || 0;
+
+      connection.release();
+
+      // Send current unread count from database to user
+      socket.emit('unread_count_update', {
+        userId: userId,
+        totalUnread: totalUnread
+      });
+
+      console.log(`Initial unread count for user ${userId}: ${totalUnread}`);
+
+    } catch (error) {
+      console.error('Error getting unread count:', error);
+    }
+  });
+
+  socket.on('disconnect', () => {
+    console.log('User disconnected:', socket.id);
+    const userData = connectedUsers.get(socket.id);
+    if (userData) {
+      connectedUsers.delete(socket.id);
+    }
+  });
+});
+// ==================== MARK ALL MESSAGES READ ENDPOINT - PERSISTENT ====================
+app.put('/api/inquiries/mark-all-read', async (req, res) => {
+  let connection;
+  try {
+    const token = req.headers.authorization?.replace('Bearer ', '');
+    if (!token) {
+      return res.status(401).json({
+        success: false,
+        message: 'Authentication required'
+      });
+    }
+
+    const decoded = jwt.verify(token, JWT_SECRET);
+    const userId = decoded.userId;
+
+    connection = await pool.getConnection();
+
+    // Get all user inquiries
+    const [inquiries] = await connection.query(
+      'SELECT * FROM inquiry_conversations WHERE user_id = ?',
+      [userId]
+    );
+
+    // Mark all admin messages as read in each inquiry and set unread_count to 0
+    for (const inquiry of inquiries) {
+      const currentMessages = JSON.parse(inquiry.messages || '[]');
+      const updatedMessages = currentMessages.map(msg => ({
+        ...msg,
+        is_read: msg.sender_type === 'admin' ? true : msg.is_read
+      }));
+
+      await connection.query(
+        'UPDATE inquiry_conversations SET messages = ?, unread_count = 0, updated_at = NOW() WHERE id = ?',
+        [JSON.stringify(updatedMessages), inquiry.id]
+      );
+    }
+
+    connection.release();
+
+    // Emit socket event for real-time update
+    io.to(`user_${userId}`).emit('unread_count_update', {
+      userId: userId,
+      totalUnread: 0
+    });
+
+    res.json({
+      success: true,
+      message: 'All messages marked as read'
+    });
+  } catch (error) {
+    console.error('Error marking all messages as read:', error);
+    if (connection) connection.release();
+    res.status(500).json({
+      success: false,
+      message: 'Failed to mark messages as read'
+    });
+  }
+});
+
+// ==================== GET USER'S UNREAD COUNT ENDPOINT - FROM DATABASE ====================
+app.get('/api/user/unread-count', async (req, res) => {
+  let connection;
+  try {
+    const token = req.headers.authorization?.replace('Bearer ', '');
+    if (!token) {
+      return res.status(401).json({
+        success: false,
+        message: 'Authentication required'
+      });
+    }
+
+    const decoded = jwt.verify(token, JWT_SECRET);
+    const userId = decoded.userId;
+
+    connection = await pool.getConnection();
+
+    const [result] = await connection.query(
+      'SELECT SUM(unread_count) as total_unread FROM inquiry_conversations WHERE user_id = ?',
+      [userId]
+    );
+
+    connection.release();
+
+    const totalUnread = result[0].total_unread || 0;
+
+    res.json({
+      success: true,
+      totalUnread: totalUnread
+    });
+  } catch (error) {
+    console.error('Error getting unread count:', error);
+    if (connection) connection.release();
+    res.status(500).json({
+      success: false,
+      message: 'Failed to get unread count'
+    });
+  }
+});
+// ==================== ENHANCED INQUIRY SYSTEM WITH PERSISTENT UNREAD COUNT ====================
+
+// Create or get inquiry - INITIALIZE unread_count to 0
+app.post('/api/inquiries', async (req, res) => {
+  let connection;
+  try {
+    const { userId, product, customerInfo } = req.body;
+
+    if (!userId || !product || !customerInfo) {
+      return res.status(400).json({
+        success: false,
+        message: 'Missing required fields'
+      });
+    }
+
+    // NEW: Check for initial message to prevent empty inquiry creation
+    const { initialMessage } = req.body;
+
+    connection = await pool.getConnection();
+
+    // Check if inquiry already exists for this user-product combination
+    const [existingInquiries] = await connection.query(
+      'SELECT * FROM inquiry_conversations WHERE user_id = ? AND product_id = ?',
+      [userId, product.id]
+    );
+
+    let inquiry;
+
+    if (existingInquiries.length > 0) {
+      // Existing inquiry found - use the existing one
+      inquiry = existingInquiries[0];
+
+      // Update inquiry timestamp but keep unread_count
+      await connection.query(
+        'UPDATE inquiry_conversations SET last_activity = NOW(), updated_at = NOW() WHERE id = ?',
+        [inquiry.id]
+      );
+
+      console.log('Existing inquiry found:', inquiry.id, 'unread_count:', inquiry.unread_count);
+    } else {
+      // If creating NEW inquiry, REQUIRE an initial message
+      if (!initialMessage || !initialMessage.trim()) {
+        connection.release();
+        // If no message, we return success: false but with a specific code or just don't create it.
+        // However, the frontend expects a success if it wants to just "check".
+        // But "check" should be done via GET /api/inquiries/user/... or similar.
+        // This POST is for CREATION/RETRIEVAL.
+        // If we strictly want to prevent empty creation, we fail here.
+        return res.status(400).json({
+          success: false,
+          message: 'Initial message required for new inquiry'
+        });
+      }
+
+      const inquiryId = generateInquiryId(userId, product.id);
+      const inquiryNumber = generateInquiryNumber();
+
+      // Prepare initial messages array
+      const initialMessages = [{
+        id: uuidv4(),
+        sender_type: 'user',
+        message: initialMessage,
+        files: [],
+        timestamp: new Date().toISOString(),
+        is_read: true, // User's own message is read
+        status: 'sent'
+      }];
+
+      // Create new inquiry with unread_count = 0 (or 1? No, user sent it, admin hasn't read it? 
+      // The schema says unread_count. Is it for User or Admin?
+      // Usually unread_count in this app seems to be for User (based on GET /api/user/unread-count).
+      // So if User sends message, unread_count for User is 0.
+      // Admin unread count is tracked differently or derived?
+      // Wait, line 2610: "if (senderType === 'admin') newUnreadCount += 1".
+      // So unread_count is "Unread by User".
+      // So creating new inquiry (by User), unread_count = 0.
+
+      await connection.query(
+        `INSERT INTO inquiry_conversations (
+          id, user_id, product_id, inquiry_number, 
+          customer_name, customer_email, customer_phone, customer_country,
+          product_data, messages, status, created_at, updated_at, last_activity, unread_count
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NOW(), NOW(), NOW(), ?)`,
+        [
+          inquiryId,
+          userId,
+          product.id,
+          inquiryNumber,
+          customerInfo.name,
+          customerInfo.email,
+          customerInfo.phone,
+          customerInfo.country,
+          JSON.stringify({
+            ...product,
+            selectedSize: product.selectedSize || 'Customizable',
+            quantity: product.quantity || 1
+          }),
+          JSON.stringify(initialMessages), // Initialize with first message
+          'new',
+          0 // Initial unread_count = 0
+        ]
+      );
+
+      const [newInquiries] = await connection.query(
+        'SELECT * FROM inquiry_conversations WHERE id = ?',
+        [inquiryId]
+      );
+
+      inquiry = newInquiries[0];
+      console.log('New inquiry created:', inquiryId, 'unread_count: 0');
+
+      // Notify admin about new inquiry via Socket.IO
+      io.emit('admin_notification', {
+        type: 'new_inquiry',
+        inquiryId: inquiryId,
+        message: 'New inquiry received',
+        customerName: customerInfo.name,
+        productName: product.name
+      });
+
+      // ALSO Emit specific event that AdminInquiry.jsx listens for
+      io.emit('admin_new_inquiry', {
+        inquiryId: inquiryId,
+        customerName: customerInfo.name,
+        productName: product.name,
+        timestamp: new Date().toISOString()
+      });
+
+      // Send email notification for new inquiry
+      try {
+        await sendInquiryNotification(inquiry, initialMessage, 'user');
+      } catch (emailError) {
+        console.error('Failed to send new inquiry email:', emailError);
+      }
+    }
+
+    // Parse the messages
+    const messages = JSON.parse(inquiry.messages || '[]');
+
+    connection.release();
+
+    res.json({
+      success: true,
+      inquiry: {
+        ...inquiry,
+        product_data: JSON.parse(inquiry.product_data),
+        messages: messages,
+        price_data: inquiry.price_data ? JSON.parse(inquiry.price_data) : null
+      },
+      isNewInquiry: existingInquiries.length === 0
+    });
+  } catch (error) {
+    console.error('Error managing inquiry:', error);
+    if (connection) connection.release();
+    res.status(500).json({
+      success: false,
+      message: 'Failed to manage inquiry: ' + error.message
+    });
+  }
+});
+
+// Get user's inquiries - RETURN PERSISTENT unread_count
+app.get('/api/inquiries/user/:userId', async (req, res) => {
+  let connection;
+  try {
+    const { userId } = req.params;
+
+    connection = await pool.getConnection();
+
+    const [inquiries] = await connection.query(
+      'SELECT * FROM inquiry_conversations WHERE user_id = ? ORDER BY last_activity DESC',
+      [userId]
+    );
+
+    const parsedInquiries = inquiries.map(inquiry => ({
+      ...inquiry,
+      product_data: JSON.parse(inquiry.product_data),
+      messages: JSON.parse(inquiry.messages || '[]'),
+      price_data: inquiry.price_data ? JSON.parse(inquiry.price_data) : null
+    }));
+
+    connection.release();
+
+    res.json({
+      success: true,
+      inquiries: parsedInquiries
+    });
+  } catch (error) {
+    console.error('Error fetching user inquiries:', error);
+    if (connection) connection.release();
+    res.status(500).json({
+      success: false,
+      message: 'Failed to fetch user inquiries: ' + error.message
+    });
+  }
+});
+
+// Get specific inquiry with real-time support
+app.get('/api/inquiries/:inquiryId', async (req, res) => {
+  let connection;
+  try {
+    const { inquiryId } = req.params;
+
+    connection = await pool.getConnection();
+
+    const [inquiries] = await connection.query(
+      'SELECT * FROM inquiry_conversations WHERE id = ?',
+      [inquiryId]
+    );
+
+    if (inquiries.length === 0) {
+      connection.release();
+      return res.status(404).json({
+        success: false,
+        message: 'Inquiry not found'
+      });
+    }
+
+    const inquiry = inquiries[0];
+    const parsedInquiry = {
+      ...inquiry,
+      product_data: JSON.parse(inquiry.product_data),
+      messages: JSON.parse(inquiry.messages || '[]'),
+      price_data: inquiry.price_data ? JSON.parse(inquiry.price_data) : null
+    };
+
+    connection.release();
+
+    res.json({
+      success: true,
+      inquiry: parsedInquiry
+    });
+  } catch (error) {
+    console.error('Error fetching inquiry details:', error);
+    if (connection) connection.release();
+    res.status(500).json({
+      success: false,
+      message: 'Failed to fetch inquiry details: ' + error.message
+    });
+  }
+});
+
+// Get all inquiries for admin - IMPROVED WITH REAL-TIME SUPPORT
+app.get('/api/inquiries', async (req, res) => {
+  let connection;
+  try {
+    connection = await pool.getConnection();
+
+    const [inquiries] = await connection.query(
+      'SELECT * FROM inquiry_conversations ORDER BY last_activity DESC'
+    );
+
+    const parsedInquiries = inquiries.map(inquiry => {
+      const messages = JSON.parse(inquiry.messages || '[]');
+      return {
+        ...inquiry,
+        product_data: JSON.parse(inquiry.product_data),
+        messages: messages,
+        price_data: inquiry.price_data ? JSON.parse(inquiry.price_data) : null
+      };
+    });
+
+    connection.release();
+
+    res.json(parsedInquiries);
+  } catch (error) {
+    console.error('Error fetching inquiries:', error);
+    if (connection) connection.release();
+    res.status(500).json({
+      success: false,
+      message: 'Failed to fetch inquiries: ' + error.message
+    });
+  }
+});
+
+// Send message to inquiry - WITH PERSISTENT UNREAD COUNT
+app.post('/api/inquiries/:inquiryId/messages', async (req, res) => {
+  let connection;
+  try {
+    const { inquiryId } = req.params;
+    const { message, senderType, files = [] } = req.body;
+
+    if ((!message || !message.trim()) && files.length === 0) {
+      return res.status(400).json({
+        success: false,
+        message: 'Message or files are required'
+      });
+    }
+
+    connection = await pool.getConnection();
+
+    // Get current inquiry with unread_count
+    const [inquiries] = await connection.query(
+      'SELECT * FROM inquiry_conversations WHERE id = ?',
+      [inquiryId]
+    );
+
+    if (inquiries.length === 0) {
+      connection.release();
+      return res.status(404).json({
+        success: false,
+        message: 'Inquiry not found'
+      });
+    }
+
+    const inquiry = inquiries[0];
+    const currentMessages = JSON.parse(inquiry.messages || '[]');
+
+    // Create new message
+    const newMessage = {
+      id: uuidv4(),
+      sender_type: senderType,
+      message: (message || '').trim(),
+      files: files,
+      timestamp: new Date().toISOString(),
+      is_read: senderType === 'admin'
+    };
+
+    // Add to messages array
+    currentMessages.push(newMessage);
+
+    // Calculate new unread count - ONLY increment for admin messages
+    let newUnreadCount = inquiry.unread_count || 0;
+    if (senderType === 'admin') {
+      newUnreadCount += 1;
+    }
+
+    console.log(`API Message - Before: ${inquiry.unread_count}, After: ${newUnreadCount}, Sender: ${senderType}`);
+
+    // Determine new status
+    let newStatus = inquiry.status;
+    if (senderType === 'admin' && inquiry.status === 'new') {
+      newStatus = 'processing';
+    } else if (senderType === 'user' && inquiry.status === 'new') {
+      newStatus = 'pending';
+    }
+
+    // Update inquiry in database with PERSISTENT unread_count
+    await connection.query(
+      `UPDATE inquiry_conversations SET 
+        messages = ?, 
+        status = ?,
+        last_activity = NOW(),
+        updated_at = NOW(),
+        unread_count = ?
+       WHERE id = ?`,
+      [JSON.stringify(currentMessages), newStatus, newUnreadCount, inquiryId]
+    );
+
+    connection.release();
+
+    // Emit real-time message to all connected clients
+    io.to(inquiryId).emit('new_message', {
+      ...newMessage,
+      inquiryId: inquiryId
+    });
+
+    // REAL-TIME NOTIFICATION: Notify user about new admin message
+    if (senderType === 'admin') {
+      // Emit to user's personal room
+      io.to(`user_${inquiry.user_id}`).emit('new_admin_message', {
+        type: 'new_message',
+        inquiryId: inquiryId,
+        message: message,
+        inquiryNumber: inquiry.inquiry_number,
+        productName: JSON.parse(inquiry.product_data).product_name,
+        unreadCount: newUnreadCount,
+        timestamp: new Date().toISOString()
+      });
+
+      // Also emit global notification for navbar with PERSISTENT count
+      io.to(`user_${inquiry.user_id}`).emit('unread_count_update', {
+        userId: inquiry.user_id,
+        totalUnread: newUnreadCount
+      });
+    }
+
+    // Notify admin about new user message
+    if (senderType === 'user') {
+      io.emit('admin_notification', {
+        type: 'new_message',
+        inquiryId: inquiryId,
+        message: 'New message from customer',
+        customerName: inquiry.customer_name
+      });
+    }
+
+    // Send email notification
+    try {
+      await sendInquiryNotification(inquiry, message, senderType);
+    } catch (emailError) {
+      console.error('Failed to send inquiry notification email:', emailError);
+    }
+
+    res.json({
+      success: true,
+      message: 'Message sent successfully',
+      messageData: newMessage,
+      status: newStatus,
+      unreadCount: newUnreadCount
+    });
+  } catch (error) {
+    console.error('Error sending message:', error);
+    if (connection) connection.release();
+    res.status(500).json({
+      success: false,
+      message: 'Failed to send message: ' + error.message
+    });
+  }
+});
+// Update inquiry status
+app.put('/api/inquiries/:inquiryId/status', async (req, res) => {
+  let connection;
+  try {
+    const { inquiryId } = req.params;
+    const { status } = req.body;
+
+    if (!status) {
+      return res.status(400).json({
+        success: false,
+        message: 'Status is required'
+      });
+    }
+
+    connection = await pool.getConnection();
+
+    // Debug: log customization_mode for incoming update
+    console.log('UPDATE product - customization_mode:', req.body.customization_mode);
+    const [result] = await connection.query(
+      'UPDATE inquiry_conversations SET status = ?, updated_at = NOW() WHERE id = ?',
+      [status, inquiryId]
+    );
+
+    // Emit status update via Socket.IO
+    io.to(inquiryId).emit('inquiry_status_updated', {
+      inquiryId: inquiryId,
+      status: status,
+      updated_at: new Date().toISOString()
+    });
+
+    connection.release();
+
+    if (result.affectedRows === 0) {
+      return res.status(404).json({
+        success: false,
+        message: 'Inquiry not found'
+      });
+    }
+
+    res.json({
+      success: true,
+      message: 'Status updated successfully'
+    });
+  } catch (error) {
+    console.error('Error updating inquiry status:', error);
+    if (connection) connection.release();
+    res.status(500).json({
+      success: false,
+      message: 'Failed to update status: ' + error.message
+    });
+  }
+});
+
+// Activate checkout for inquiry
+app.put('/api/inquiries/:inquiryId/activate-checkout', async (req, res) => {
+  let connection;
+  try {
+    const { inquiryId } = req.params;
+    const { prices, status = 'completed' } = req.body;
+
+    if (!prices || Object.keys(prices).length === 0) {
+      return res.status(400).json({
+        success: false,
+        message: 'Price data is required'
+      });
+    }
+
+    connection = await pool.getConnection();
+
+    const [result] = await connection.query(
+      'UPDATE inquiry_conversations SET price_data = ?, status = ?, is_checkout_active = TRUE, updated_at = NOW() WHERE id = ?',
+      [JSON.stringify(prices), status, inquiryId]
+    );
+
+    // Emit checkout activation via Socket.IO
+    io.to(inquiryId).emit('checkout_activated', {
+      inquiryId: inquiryId,
+      prices: prices,
+      status: status
+    });
+
+    connection.release();
+
+    if (result.affectedRows === 0) {
+      return res.status(404).json({
+        success: false,
+        message: 'Inquiry not found'
+      });
+    }
+
+    res.json({
+      success: true,
+      message: 'Checkout activated successfully',
+      status: status
+    });
+  } catch (error) {
+    console.error('Error activating checkout:', error);
+    if (connection) connection.release();
+    res.status(500).json({
+      success: false,
+      message: 'Failed to activate checkout: ' + error.message
+    });
+  }
+});
+
+// File upload for inquiry attachments
+app.post('/api/inquiries/:inquiryId/upload', async (req, res) => {
+  let connection;
+  try {
+    if (!req.files || Object.keys(req.files).length === 0) {
+      return res.status(400).json({
+        success: false,
+        message: 'No files were uploaded.'
+      });
+    }
+
+    const { inquiryId } = req.params;
+    const files = Array.isArray(req.files.files) ? req.files.files : [req.files.files];
+    const uploadResults = [];
+
+    // Validate inquiry exists
+    connection = await pool.getConnection();
+    const [inquiries] = await connection.query(
+      'SELECT id, user_id FROM inquiry_conversations WHERE id = ?',
+      [inquiryId]
+    );
+
+    if (inquiries.length === 0) {
+      connection.release();
+      return res.status(404).json({
+        success: false,
+        message: 'Inquiry not found'
+      });
+    }
+
+    const toSlug = (s) => String(s || '').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '');
+    let inquiryFolder = `yokebud craft/inquiries/${inquiryId}`;
+    try {
+      const uid = inquiries[0] && inquiries[0].user_id;
+      if (uid) {
+        const [userRows] = await connection.query('SELECT first_name, last_name FROM user_profiles WHERE user_id = ? LIMIT 1', [uid]);
+        let name = `user-${uid}`;
+        if (userRows.length > 0) {
+          const fn = userRows[0].first_name || '';
+          const ln = userRows[0].last_name || '';
+          const full = `${fn} ${ln}`.trim();
+          name = full || name;
+        }
+        const userSlug = toSlug(name);
+        inquiryFolder = `yokebud craft/users/${userSlug}/inquiries/${inquiryId}`;
+      }
+    } catch (_) { }
+
+    // Upload each file to Cloudinary
+    for (const file of files) {
+      const allowedTypes = [
+        'image/jpeg', 'image/png', 'image/webp', 'image/gif',
+        'application/pdf',
+        'text/plain',
+        'application/msword',
+        'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+        'application/vnd.ms-excel',
+        'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+        'application/zip',
+        'application/vnd.rar'
+      ];
+
+      if (!allowedTypes.includes(file.mimetype)) {
+        connection.release();
+        return res.status(400).json({
+          success: false,
+          message: 'Invalid file type. Only images, PDF, documents, and archives are allowed.'
+        });
+      }
+
+      try {
+        const result = await new Promise((resolve, reject) => {
+          const uploadStream = cloudinary.uploader.upload_stream(
+            {
+              folder: inquiryFolder,
+              public_id: `file_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`,
+              resource_type: 'auto'
+            },
+            (error, result) => {
+              if (error) {
+                console.error('Cloudinary upload error:', error);
+                reject(error);
+              } else {
+                resolve(result);
+              }
+            }
+          );
+          uploadStream.end(file.data);
+        });
+
+        uploadResults.push({
+          url: result.secure_url,
+          public_id: result.public_id,
+          name: file.name,
+          type: file.mimetype,
+          size: file.size
+        });
+      } catch (uploadError) {
+        console.error('File upload failed:', uploadError);
+        continue;
+      }
+    }
+
+    connection.release();
+
+    res.json({
+      success: true,
+      message: `${uploadResults.length} file(s) uploaded successfully`,
+      files: uploadResults
+    });
+  } catch (error) {
+    console.error('Upload endpoint error:', error);
+    if (connection) connection.release();
+    res.status(500).json({
+      success: false,
+      message: 'Failed to upload files',
+      error: error.message
+    });
+  }
+});
+
 // Fallback to client-side routing for all other routes
 app.get('*', (req, res) => {
   const indexPath = path.join(CLIENT_BUILD_PATH, 'index.html');
@@ -12117,7 +13269,6 @@ server.listen(PORT, async () => {
     console.error('Initial sitemap generation failed:', err.message);
   }
 
-  
   console.log(`Enhanced Socket.IO server with persistent unread count initialized`);
   console.log(`Environment: ${process.env.NODE_ENV || 'development'}`);
 
