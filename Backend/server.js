@@ -8791,19 +8791,60 @@ app.put('/api/orders/:orderId/status', requireAdminAuth, async (req, res) => {
     const orderId = String(req.params.orderId || '');
     const { status } = req.body || {};
     const allowed = ['pending','paid','processing','shipped','delivered','cancelled','refunded'];
-    if (!status || !allowed.includes(status)) {
+    // The admin UI sends values like "Delivered"; normalise to the lowercase canonical stored value.
+    const normalizedStatus = String(status || '').trim().toLowerCase();
+    if (!normalizedStatus || !allowed.includes(normalizedStatus)) {
       return res.status(400).json({ success: false, message: 'Invalid status' });
     }
     conn = await pool.getConnection();
-    const [result] = await conn.query(
-      'UPDATE orders SET status = ?, updated_at = NOW() WHERE order_id = ?',
-      [status, orderId]
-    );
-    conn.release();
-    if (result.affectedRows === 0) {
+    const [existingRows] = await conn.query('SELECT status FROM orders WHERE order_id = ? LIMIT 1', [orderId]);
+    if (existingRows.length === 0) {
+      conn.release();
       return res.status(404).json({ success: false, message: 'Order not found' });
     }
-    res.json({ success: true, message: 'Status updated', status });
+    const previousStatus = existingRows[0].status;
+    await conn.query(
+      'UPDATE orders SET status = ?, updated_at = NOW() WHERE order_id = ?',
+      [normalizedStatus, orderId]
+    );
+    const [ownerRows] = await conn.query(
+      `SELECT o.user_id AS auth_user_id,
+              o.customer_email AS customer_email,
+              o.customer_name AS customer_name,
+              o.tracking_number AS tracking_number,
+              up.id AS profile_id,
+              uc.email AS user_email
+         FROM orders o
+         LEFT JOIN user_profiles up ON up.user_id = o.user_id
+         LEFT JOIN user_credentials uc ON uc.user_id = up.user_id
+        WHERE o.order_id = ?
+        LIMIT 1`,
+      [orderId]
+    );
+    conn.release();
+
+    const owner = ownerRows[0] || {};
+    res.json({ success: true, message: 'Status updated', status: normalizedStatus });
+
+    // Realtime: reflect the change on the customer's profile page instantly
+    io.emit('order_updated', {
+      orderId,
+      userId: owner.profile_id ?? null,
+      authUserId: owner.auth_user_id ?? null,
+      status: normalizedStatus,
+      timestamp: new Date().toISOString()
+    });
+
+    // Email the customer about the status change (only when it actually changed)
+    if (String(previousStatus) !== normalizedStatus) {
+      const customerEmail = owner.customer_email || owner.user_email || '';
+      if (customerEmail) {
+        sendOrderStatusUpdateEmail(orderId, normalizedStatus, { email: customerEmail, firstName: owner.customer_name || '' }, owner.tracking_number || null, null)
+          .catch((err) => console.error('Order status update email error:', err?.message || err));
+      } else {
+        console.warn(`⚠️ Order #${orderId} status email skipped: customer email missing`);
+      }
+    }
   } catch (err) {
     if (conn) { try { conn.release(); } catch (_) {} }
     res.status(500).json({ success: false, message: err.message });
@@ -8832,20 +8873,93 @@ app.put('/api/orders/:orderId/estimated-delivery', requireAdminAuth, async (req,
   let conn;
   try {
     const orderId = String(req.params.orderId || '');
-    const { estimated_delivery, tracking_number, tracking_url } = req.body || {};
+    const body = req.body || {};
+    // The admin UI sends `estimated_delivery_date`; older callers sent `estimated_delivery`.
+    const hasDelivery = body.estimated_delivery_date !== undefined || body.estimated_delivery !== undefined;
+    const estimatedDelivery = body.estimated_delivery_date !== undefined ? body.estimated_delivery_date : body.estimated_delivery;
+    const { tracking_number, tracking_url } = body;
+    if (!hasDelivery && tracking_number === undefined && tracking_url === undefined) {
+      return res.status(400).json({ success: false, message: 'No fields to update' });
+    }
     conn = await pool.getConnection();
-    const [result] = await conn.query(
-      `UPDATE orders SET
-         estimated_delivery = ?,
-         tracking_number = ?,
-         tracking_url = ?,
-         updated_at = NOW()
-       WHERE order_id = ?`,
-      [estimated_delivery || null, tracking_number || null, tracking_url || null, orderId]
+
+    // The orders table can expose either column name depending on how it was provisioned.
+    const [colRows] = await conn.query(
+      `SELECT COLUMN_NAME FROM INFORMATION_SCHEMA.COLUMNS
+        WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'orders'
+          AND COLUMN_NAME IN ('estimated_delivery_date','estimated_delivery')`
+    );
+    const colSet = new Set((colRows || []).map((r) => r.COLUMN_NAME));
+    const deliveryColumns = ['estimated_delivery_date', 'estimated_delivery'].filter((c) => colSet.has(c));
+
+    const [existingRows] = await conn.query(
+      `SELECT status${deliveryColumns.length ? `, ${deliveryColumns[0]} AS current_delivery` : ''}
+         FROM orders WHERE order_id = ? LIMIT 1`,
+      [orderId]
+    );
+    if (existingRows.length === 0) {
+      conn.release();
+      return res.status(404).json({ success: false, message: 'Order not found' });
+    }
+    const previousDelivery = existingRows[0].current_delivery ?? null;
+
+    const sets = [];
+    const values = [];
+    if (hasDelivery) {
+      for (const col of deliveryColumns) {
+        sets.push(`${col} = ?`);
+        values.push(estimatedDelivery || null);
+      }
+    }
+    if (tracking_number !== undefined) { sets.push('tracking_number = ?'); values.push(tracking_number || null); }
+    if (tracking_url !== undefined) { sets.push('tracking_url = ?'); values.push(tracking_url || null); }
+    if (sets.length === 0) {
+      conn.release();
+      return res.status(400).json({ success: false, message: 'No fields to update' });
+    }
+
+    values.push(orderId);
+    await conn.query(`UPDATE orders SET ${sets.join(', ')}, updated_at = NOW() WHERE order_id = ?`, values);
+
+    const [ownerRows] = await conn.query(
+      `SELECT o.user_id AS auth_user_id,
+              o.customer_email AS customer_email,
+              o.customer_name AS customer_name,
+              o.tracking_number AS tracking_number,
+              up.id AS profile_id,
+              uc.email AS user_email
+         FROM orders o
+         LEFT JOIN user_profiles up ON up.user_id = o.user_id
+         LEFT JOIN user_credentials uc ON uc.user_id = up.user_id
+        WHERE o.order_id = ?
+        LIMIT 1`,
+      [orderId]
     );
     conn.release();
-    if (result.affectedRows === 0) return res.status(404).json({ success: false, message: 'Order not found' });
+
+    const owner = ownerRows[0] || {};
     res.json({ success: true, message: 'Delivery info updated' });
+
+    // Realtime: notify the customer about delivery / tracking changes
+    io.emit('order_updated', {
+      orderId,
+      userId: owner.profile_id ?? null,
+      authUserId: owner.auth_user_id ?? null,
+      estimated_delivery_date: hasDelivery ? (estimatedDelivery || null) : previousDelivery,
+      tracking_number: tracking_number !== undefined ? (tracking_number || null) : (owner.tracking_number || null),
+      timestamp: new Date().toISOString()
+    });
+
+    // Email the customer when the estimated delivery date actually changed
+    if (hasDelivery && String(previousDelivery || '') !== String(estimatedDelivery || '')) {
+      const customerEmail = owner.customer_email || owner.user_email || '';
+      if (customerEmail) {
+        sendEstimatedDeliveryUpdateEmail(orderId, { email: customerEmail, firstName: owner.customer_name || '' }, estimatedDelivery || null)
+          .catch((err) => console.error('Estimated delivery update email error:', err?.message || err));
+      } else {
+        console.warn(`⚠️ Order #${orderId} delivery email skipped: customer email missing`);
+      }
+    }
   } catch (err) {
     if (conn) { try { conn.release(); } catch (_) {} }
     res.status(500).json({ success: false, message: err.message });
