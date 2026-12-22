@@ -418,7 +418,7 @@ async function ensureProductVariantsSchema() {
 
 ensureProductVariantsSchema();
 
-async function ensureProductVariationsSchema() {
+async function ensurpZEAWYtiB6bJ16NuLbGCc6CZ6jJdKfb63() {
   let connection;
   try {
     connection = await pool.getConnection();
@@ -448,10 +448,10 @@ async function ensureProductVariationsSchema() {
   }
 }
 
-ensureProductVariationsSchema();
+ensurpZEAWYtiB6bJ16NuLbGCc6CZ6jJdKfb63();
 
 // ===== এই ফাংশনটি যোগ করুন =====
-async function ensureQuantityDiscountRangesSchema() {
+async function ensurpZEAWYtiB6bJ16NuLbGCc6CZ6jJdKfb63() {
   let connection;
   try {
     connection = await pool.getConnection();
@@ -477,7 +477,7 @@ async function ensureQuantityDiscountRangesSchema() {
   }
 }
 
-ensureQuantityDiscountRangesSchema();
+ensurpZEAWYtiB6bJ16NuLbGCc6CZ6jJdKfb63();
 
 async function ensureCustomLaserOrdersSchema() {
   let connection;
@@ -496,6 +496,7 @@ async function ensureCustomLaserOrdersSchema() {
         material VARCHAR(100) NULL,
         status VARCHAR(50) DEFAULT 'pending',
         notes TEXT NULL,
+        checkout_active TINYINT(1) NOT NULL DEFAULT 0,
         created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
         updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
         PRIMARY KEY (id),
@@ -520,6 +521,11 @@ async function ensureCustomLaserOrdersSchema() {
     if (!colNames.has('category')) {
       await connection.query("ALTER TABLE custom_laser_orders ADD COLUMN category VARCHAR(100) NULL");
       console.log('Added category column to custom_laser_orders table.');
+    }
+
+    if (!colNames.has('checkout_active')) {
+      await connection.query("ALTER TABLE custom_laser_orders ADD COLUMN checkout_active TINYINT(1) NOT NULL DEFAULT 0");
+      console.log('Added checkout_active column to custom_laser_orders table.');
     }
   } catch (err) {
     console.error('Custom laser orders schema setup error:', err.message);
@@ -578,7 +584,7 @@ async function ensureAdminOtpSchema() {
 
 ensureAdminOtpSchema();
 
-async function ensureCategoriesExtendedSchema() {
+async function ensurpZEAWYtiB6bJ16NuLbGCc6CZ6jJdKfb63() {
   let connection;
   try {
     connection = await pool.getConnection();
@@ -619,7 +625,7 @@ async function ensureCategoriesExtendedSchema() {
   }
 }
 
-ensureCategoriesExtendedSchema();
+ensurpZEAWYtiB6bJ16NuLbGCc6CZ6jJdKfb63();
 
 async function ensureSeoSchema() {
   let connection;
@@ -896,7 +902,7 @@ async function ensureProductPreorderSchema() {
 
 ensureProductPreorderSchema();
 
-async function ensureProductStockStatusSchema() {
+async function ensurpZEAWYtiB6bJ16NuLbGCc6CZ6jJdKfb63() {
   let connection;
   try {
     connection = await pool.getConnection();
@@ -921,7 +927,7 @@ async function ensureProductStockStatusSchema() {
   }
 }
 
-ensureProductStockStatusSchema();
+ensurpZEAWYtiB6bJ16NuLbGCc6CZ6jJdKfb63();
 
 async function ensureEngravingTypeSchema() {
   let connection;
@@ -3488,6 +3494,144 @@ const renderInquiryNotificationEmail = (recipientName, senderName, inquiryNumber
   });
 };
 
+// 9.6. CUSTOM LASER ORDER EMAILS
+const ADMIN_EMAIL = process.env.ADMIN_EMAIL || 'yokebud@gmail.com';
+const ADMIN_PANEL_URL = process.env.ADMIN_URL || `${PUBLIC_SITE_URL}/admin`;
+const CUSTOM_ORDER_STATUS_LABELS = {
+  pending: 'Pending Review',
+  reviewed: 'Reviewed',
+  in_progress: 'In Progress',
+  completed: 'Completed',
+  cancelled: 'Cancelled'
+};
+
+const escapeHtml = (value) => String(value ?? '')
+  .replace(/&/g, '&amp;')
+  .replace(/</g, '&lt;')
+  .replace(/>/g, '&gt;')
+  .replace(/"/g, '&quot;')
+  .replace(/'/g, '&#39;');
+
+const formatCustomOrderDimensions = (order) => {
+  const parts = [];
+  if (order.width) parts.push(`${Number(order.width)}cm`);
+  if (order.height) parts.push(`${Number(order.height)}cm`);
+  if (order.depth) parts.push(`${Number(order.depth)}cm`);
+  return parts.length ? parts.join(' × ') : 'Not specified';
+};
+
+const labelCustomOrderStatus = (status) =>
+  CUSTOM_ORDER_STATUS_LABELS[status] || String(status || '').replace(/_/g, ' ').replace(/\b\w/g, c => c.toUpperCase());
+
+const buildCustomOrderDetailsCard = (order) => `
+  <div class="email-card">
+    <h3 class="card-title">Order #${order.id}</h3>
+    <p style="margin-bottom: 10px;"><strong>Project:</strong> ${escapeHtml(order.title)}</p>
+    <p style="margin-bottom: 10px;"><strong>Category:</strong> ${escapeHtml(order.category || 'N/A')}</p>
+    <p style="margin-bottom: 10px;"><strong>Material:</strong> ${escapeHtml(order.material || 'N/A')}</p>
+    <p style="margin-bottom: 10px;"><strong>Dimensions (W × H × D):</strong> ${formatCustomOrderDimensions(order)}</p>
+    <p style="margin-bottom: 0;"><strong>Description:</strong><br>${escapeHtml(order.description).replace(/\n/g, '<br>')}</p>
+  </div>
+`;
+
+// Admin notification for a newly submitted custom laser order
+const renderCustomLaserOrderAdminEmail = (order) => {
+  const customerName = [order.first_name, order.last_name].filter(Boolean).join(' ') || 'Guest';
+
+  const contentHtml = `
+    <div class="content-section">
+      <div style="text-align: center; margin-bottom: 30px;">
+        <h2 class="content-title">New Custom Laser Order</h2>
+        <p class="content-text">
+          A customer has submitted a new custom order request. Review the details and set the price to continue.
+        </p>
+      </div>
+
+      ${buildCustomOrderDetailsCard(order)}
+
+      <div class="email-card">
+        <h3 class="card-title">Customer Information</h3>
+        <p style="margin-bottom: 8px;"><strong>Name:</strong> ${escapeHtml(customerName)}</p>
+        <p style="margin-bottom: 8px;"><strong>Email:</strong> ${escapeHtml(order.email || 'N/A')}</p>
+        <p style="margin-bottom: 0;"><strong>Phone:</strong> ${escapeHtml(order.phone || 'N/A')}</p>
+      </div>
+
+      <p class="content-text">
+        Open the admin panel to review the request, set a price and activate checkout for the customer.
+      </p>
+    </div>
+  `;
+
+  return renderThemedEmail({
+    title: 'New Custom Order Request',
+    subtitle: `Custom Laser Order #${order.id}`,
+    contentHtml,
+    primaryCtaText: 'Review in Admin Panel',
+    primaryCtaUrl: `${ADMIN_PANEL_URL}/orders`,
+    footerNote: 'Automated notification for Yokebud craft admins.'
+  });
+};
+
+// Customer notification when their custom laser order is updated
+const renderCustomLaserOrderUpdateEmail = (order, updates = {}) => {
+  const firstName = order.first_name || 'there';
+  const statusLabel = labelCustomOrderStatus(order.status);
+  const priceValue = Number(order.price || 0);
+  const hasPrice = priceValue > 0;
+  const checkoutActive = Boolean(order.checkout_active);
+
+  const changes = [];
+  if (updates.statusChanged) changes.push(`Status updated to <strong>${escapeHtml(statusLabel)}</strong>`);
+  if (updates.priceChanged && hasPrice) changes.push(`Price set to <strong>€${priceValue.toFixed(2)}</strong>`);
+  if (updates.checkoutActivated) changes.push('<strong>Checkout is now available</strong>');
+
+  const changesHtml = changes.length
+    ? `<ul style="color: ${EMAIL_THEME.textLight}; line-height: 1.8; padding-left: 20px; margin-bottom: 0;">
+        ${changes.map(item => `<li>${item}</li>`).join('')}
+      </ul>`
+    : `<p class="content-text" style="margin-bottom: 0;">Your order details have been updated.</p>`;
+
+  const contentHtml = `
+    <div class="content-section">
+      <div style="text-align: center; margin-bottom: 30px;">
+        <h2 class="content-title">Custom Order Update</h2>
+        <p class="content-text">
+          Hi ${escapeHtml(firstName)}, there is an update on your custom laser order.
+        </p>
+      </div>
+
+      <div class="email-card">
+        <h3 class="card-title">What changed</h3>
+        ${changesHtml}
+      </div>
+
+      ${buildCustomOrderDetailsCard(order)}
+
+      <div class="email-card">
+        <h3 class="card-title">Current Status</h3>
+        <p style="margin-bottom: 8px;"><strong>Status:</strong> ${escapeHtml(statusLabel)}</p>
+        <p style="margin-bottom: 8px;"><strong>Price:</strong> ${hasPrice ? `€${priceValue.toFixed(2)}` : 'To be confirmed'}</p>
+        <p style="margin-bottom: 0;"><strong>Checkout:</strong> ${checkoutActive ? 'Available' : 'Not available yet'}</p>
+      </div>
+
+      <p class="content-text">
+        ${checkoutActive
+          ? 'Great news — checkout is now open for this order. Click the button below to complete your order.'
+          : 'We will notify you again as soon as your order is ready for checkout.'}
+      </p>
+    </div>
+  `;
+
+  return renderThemedEmail({
+    title: checkoutActive ? 'Ready for Checkout' : 'Custom Order Update',
+    subtitle: `Custom Laser Order #${order.id}`,
+    contentHtml,
+    primaryCtaText: checkoutActive ? 'Complete Checkout' : 'View My Orders',
+    primaryCtaUrl: `${PUBLIC_SITE_URL}/UserProfile/orders?subtab=custom`,
+    footerNote: 'You are receiving this email because you submitted a custom order at Yokebud craft.'
+  });
+};
+
 // 10. PASSWORD RESET EMAIL
 const renderPasswordResetEmail = (email, resetToken) => {
   const resetUrl = `${PUBLIC_SITE_URL}/reset-password?token=${resetToken}&email=${encodeURIComponent(email)}`;
@@ -3892,6 +4036,57 @@ const sendInquiryNotification = async (inquiry, message, senderType) => {
     return true;
   } catch (error) {
     console.error('❌ Inquiry notification error:', error);
+    return false;
+  }
+};
+
+// Send custom laser order notification to admin (new request)
+const sendCustomLaserOrderAdminEmail = async (order) => {
+  if (!order) return false;
+  const html = renderCustomLaserOrderAdminEmail(order);
+  const mailOptions = {
+    from: process.env.EMAIL_FROM || 'Yokebud craft System <yokebud@gmail.com>',
+    to: ADMIN_EMAIL,
+    replyTo: order.email || undefined,
+    subject: `🛠️ New Custom Laser Order #${order.id} - ${order.title}`,
+    html,
+    priority: 'high'
+  };
+
+  try {
+    await sendMail(mailOptions);
+    console.log(`📧 Custom laser order #${order.id} notification sent to admin (${ADMIN_EMAIL})`);
+    return true;
+  } catch (error) {
+    console.error('❌ Custom laser order admin email error:', error?.message || error);
+    return false;
+  }
+};
+
+// Send custom laser order update email to the customer
+const sendCustomLaserOrderUpdateEmail = async (order, updates = {}) => {
+  if (!order || !order.email) {
+    console.warn(`⚠️ Custom laser order #${order?.id ?? 'unknown'} update skipped: customer email missing`);
+    return false;
+  }
+  const html = renderCustomLaserOrderUpdateEmail(order, updates);
+  const subject = updates.checkoutActivated
+    ? `✅ Your custom order #${order.id} is ready for checkout - Yokebud craft`
+    : `📝 Update on your custom order #${order.id} - Yokebud craft`;
+  const mailOptions = {
+    from: process.env.EMAIL_FROM || 'Yokebud craft <yokebud@gmail.com>',
+    to: order.email,
+    subject,
+    html,
+    priority: 'high'
+  };
+
+  try {
+    await sendMail(mailOptions);
+    console.log(`📧 Custom laser order #${order.id} update email sent to ${order.email}`);
+    return true;
+  } catch (error) {
+    console.error('❌ Custom laser order update email error:', error?.message || error);
     return false;
   }
 };
@@ -6954,7 +7149,7 @@ const sendUserOtpEmail = async (email, otp, purpose = 'login') => {
           <p style="margin:0;color:#777;font-size:0.8rem;line-height:1.55">If you did not request this, you can safely ignore this email. Never share your OTP with anyone.</p>
         </div>
         <div style="padding:18px 28px;background:rgba(255,255,255,0.02);border-top:1px solid rgba(255,255,255,0.05);text-align:center;color:#666;font-size:0.75rem">
-          © ${new Date().getFullYear()} Yokebud Craft — Laser Engraving, Cutting & 3D Printing Studio
+          © ${new Date().getFullYear()} Yokebud Craft — Laser Engraving, Cutting & Apparel Printing Studio
         </div>
       </div>
     `;
@@ -7913,7 +8108,7 @@ const parseOrderRow = (o) => {
   return parsed;
 };
 
-async function ensurePendingStripeCheckoutsSchema(connection) {
+async function ensurpZEAWYtiB6bJ16NuLbGCc6CZ6jJdKfb63(connection) {
   await connection.query(`
     CREATE TABLE IF NOT EXISTS stripe_pending_checkouts (
       order_id VARCHAR(100) NOT NULL PRIMARY KEY,
@@ -8048,7 +8243,7 @@ async function loadValidPromoRecord(code, { userId = null, productIds = [] } = {
 
 // Distribute the discount across product lines (proportional, last line absorbs
 // the rounding remainder) so Stripe Tax is calculated on the discounted base.
-function distributeDiscountAcrossLines(lines, discount) {
+function distrpZEAWYtiB6bJ16NuLbGCc6CZ6jJdKfb63(lines, discount) {
   const totals = lines.map((line) => line.lineTotal);
   const sum = totals.reduce((acc, value) => acc + value, 0);
   if (!(discount > 0) || sum <= 0) return totals;
@@ -8147,7 +8342,7 @@ async function calculateStripeTaxForBreakdown(breakdown, currency, address) {
   if (!stripe) return { available: false, reason: 'stripe_unavailable' };
   if (!isStripeTaxEnabled()) return { available: false, reason: 'tax_disabled' };
 
-  const discountedLineTotals = distributeDiscountAcrossLines(breakdown.lines, breakdown.discount);
+  const discountedLineTotals = distrpZEAWYtiB6bJ16NuLbGCc6CZ6jJdKfb63(breakdown.lines, breakdown.discount);
   const lineItems = breakdown.lines
     .map((line, idx) => ({
       amount: toCents(discountedLineTotals[idx]),
@@ -8268,7 +8463,7 @@ async function finalizePaidStripeSession(session) {
 
   const connection = await pool.getConnection();
   try {
-    await ensurePendingStripeCheckoutsSchema(connection);
+    await ensurpZEAWYtiB6bJ16NuLbGCc6CZ6jJdKfb63(connection);
     await connection.beginTransaction();
 
     const [pendingRows] = await connection.query(
@@ -8391,7 +8586,7 @@ app.post('/api/stripe/webhook', async (req, res) => {
     } else if (event.type === 'checkout.session.expired') {
       const connection = await pool.getConnection();
       try {
-        await ensurePendingStripeCheckoutsSchema(connection);
+        await ensurpZEAWYtiB6bJ16NuLbGCc6CZ6jJdKfb63(connection);
         await connection.query('DELETE FROM stripe_pending_checkouts WHERE session_id = ?', [event.data.object.id]);
       } finally {
         connection.release();
@@ -8754,7 +8949,7 @@ app.post('/api/create-checkout-session', async (req, res) => {
     const session = await stripe.checkout.sessions.create(sessionParams);
 
     conn = await pool.getConnection();
-    await ensurePendingStripeCheckoutsSchema(conn);
+    await ensurpZEAWYtiB6bJ16NuLbGCc6CZ6jJdKfb63(conn);
     const name = [customer?.firstName, customer?.lastName].filter(Boolean).join(' ') || customer?.name || null;
     const shippingAddress = customer ? {
       name,
@@ -11083,8 +11278,34 @@ app.post('/api/custom-laser-orders', async (req, res) => {
       ]
     );
 
+    const orderId = result.insertId;
+
+    // Fetch the full order (with customer info) so notifications carry complete data
+    const [orderRows] = await conn.query(`
+      SELECT clo.*, up.first_name, up.last_name, up.phone,
+             uc.email
+      FROM custom_laser_orders clo
+      LEFT JOIN user_profiles up ON up.id = clo.user_id
+      LEFT JOIN user_credentials uc ON uc.user_id = up.user_id
+      WHERE clo.id = ?
+      LIMIT 1
+    `, [orderId]);
+    const orderData = orderRows[0] || null;
+
     conn.release();
-    res.json({ success: true, message: 'Custom laser order submitted successfully', orderId: result.insertId });
+    conn = null;
+    res.json({ success: true, message: 'Custom laser order submitted successfully', orderId });
+
+    // Notify admin and push a realtime update to connected clients
+    if (orderData) {
+      sendCustomLaserOrderAdminEmail(orderData).catch(err => console.error('Custom order admin email error:', err?.message || err));
+    }
+    io.emit('custom_laser_order_created', {
+      orderId,
+      userId: profileId,
+      status: 'pending',
+      timestamp: new Date().toISOString()
+    });
   } catch (err) {
     if (conn) conn.release();
     res.status(500).json({ success: false, message: err.message });
@@ -11186,9 +11407,17 @@ app.put('/api/admin/custom-laser-orders/:id', requireAdminAuth, async (req, res)
   let conn;
   try {
     const { id } = req.params;
-    const { status, price, notes } = req.body;
+    const { status, price, notes, checkout_active } = req.body;
 
     conn = await pool.getConnection();
+
+    // Capture previous state to detect meaningful changes for notifications
+    const [prevRows] = await conn.query('SELECT * FROM custom_laser_orders WHERE id = ? LIMIT 1', [id]);
+    if (prevRows.length === 0) {
+      conn.release();
+      return res.status(404).json({ success: false, message: 'Custom laser order not found' });
+    }
+    const previous = prevRows[0];
 
     // Build update query dynamically
     const updates = [];
@@ -11206,6 +11435,10 @@ app.put('/api/admin/custom-laser-orders/:id', requireAdminAuth, async (req, res)
       updates.push('notes = ?');
       values.push(notes);
     }
+    if (checkout_active !== undefined) {
+      updates.push('checkout_active = ?');
+      values.push(checkout_active ? 1 : 0);
+    }
 
     if (updates.length === 0) {
       conn.release();
@@ -11218,21 +11451,55 @@ app.put('/api/admin/custom-laser-orders/:id', requireAdminAuth, async (req, res)
       values
     );
 
+    // Fetch the updated order along with customer details
+    const [updatedRows] = await conn.query(`
+      SELECT clo.*, up.first_name, up.last_name, up.phone,
+             uc.email
+      FROM custom_laser_orders clo
+      LEFT JOIN user_profiles up ON up.id = clo.user_id
+      LEFT JOIN user_credentials uc ON uc.user_id = up.user_id
+      WHERE clo.id = ?
+      LIMIT 1
+    `, [id]);
+    const updated = updatedRows[0] || null;
+
     // If checkout was activated, update inquiry checkout state if linked
     if (status === 'quote_ready' || status === 'approved') {
-      const [orders] = await conn.query('SELECT inquiry_id, price FROM custom_laser_orders WHERE id = ?', [id]);
-      if (orders.length > 0 && orders[0].inquiry_id) {
-        const order = orders[0];
-        const priceVal = order.price || 0.00;
+      if (updated && updated.inquiry_id) {
+        const priceVal = updated.price || 0.00;
         await conn.query(
           'UPDATE inquiry_conversations SET is_checkout_active = TRUE, price_data = ?, status = ?, updated_at = NOW() WHERE id = ?',
-          [JSON.stringify({ price: priceVal }), 'quote_ready', order.inquiry_id]
+          [JSON.stringify({ price: priceVal }), 'quote_ready', updated.inquiry_id]
         );
       }
     }
 
     conn.release();
+    conn = null;
+
+    const statusChanged = status !== undefined && String(status) !== String(previous.status);
+    const priceChanged = price !== undefined && Number(price ? parseFloat(price) : 0) !== Number(previous.price || 0);
+    const checkoutActivated = checkout_active !== undefined
+      && Boolean(checkout_active)
+      && !Boolean(previous.checkout_active);
+
     res.json({ success: true, message: 'Custom laser order updated successfully' });
+
+    // Push a realtime update to connected clients (customer + admin)
+    io.emit('custom_laser_order_updated', {
+      orderId: Number(id),
+      userId: updated?.user_id ?? previous.user_id ?? null,
+      status: updated?.status ?? previous.status,
+      price: updated?.price ?? previous.price,
+      checkout_active: updated ? Boolean(updated.checkout_active) : Boolean(previous.checkout_active),
+      timestamp: new Date().toISOString()
+    });
+
+    // Notify the customer when something meaningful changed
+    if ((statusChanged || priceChanged || checkoutActivated) && updated) {
+      sendCustomLaserOrderUpdateEmail(updated, { statusChanged, priceChanged, checkoutActivated })
+        .catch(err => console.error('Custom order update email error:', err?.message || err));
+    }
   } catch (err) {
     if (conn) conn.release();
     res.status(500).json({ success: false, message: err.message });
