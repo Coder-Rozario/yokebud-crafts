@@ -34,7 +34,7 @@ const ALLOWED_ORIGINS = (
         'https://api.yokebud.fi',
         'http://localhost:5173',
         'http://localhost:3000',
-        'http://localhost:5000',
+        'https://api.yokebud.fi',
       ]
 )
   .map((origin) => origin.trim())
