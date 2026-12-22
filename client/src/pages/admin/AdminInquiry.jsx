@@ -9,6 +9,7 @@ import {
   FiExternalLink, FiFile, FiBell, FiMenu, FiX as FiClose
 } from 'react-icons/fi';
 import { ToastContainer, toast } from 'react-toastify';
+import { ListRowSkeleton } from '../../components/Skeleton';
 import 'react-toastify/dist/ReactToastify.css';
 import io from 'socket.io-client';
 import { apiFetch } from '../../utils/api';
@@ -29,8 +30,8 @@ const THEME = {
     inputBg: 'rgba(0, 0, 0, 0.3)'
   },
   shadows: {
-    card: '0 8px 32px 0 rgba(0, 0, 0, 0.37)',
-    glow: '0 0 15px rgba(191, 149, 63, 0.2)', 
+    card: '0 8px 30px 0 rgba(0, 0, 0, 0.37)',
+    glow: '0 0 15px rgba(191, 149, 63, 0.2)',
   },
   textStyles: {
     silverTitle: {
@@ -43,7 +44,9 @@ const THEME = {
 };
 
 // Socket.IO client
-const BACKEND_URL = import.meta.env.VITE_BACKEND_URL || 'https://api.yokebud.fi';
+const BACKEND_URL = (typeof window !== 'undefined' && ['localhost', '127.0.0.1'].includes(window.location.hostname))
+  ? 'https://api.yokebud.fi'
+  : (import.meta.env.VITE_BACKEND_URL || 'https://api.yokebud.fi');
 const socket = io(BACKEND_URL, {
   transports: ['websocket'],
   withCredentials: true,
@@ -78,7 +81,7 @@ const formatTime = (timestamp) => {
     const now = new Date();
     const time = new Date(timestamp);
     if (isNaN(time.getTime())) return 'Invalid date';
-    
+
     const diffMs = now - time;
     const diffMins = Math.floor(diffMs / 60000);
     const diffHours = Math.floor(diffMs / 3600000);
@@ -88,7 +91,7 @@ const formatTime = (timestamp) => {
     if (diffMins < 60) return `${diffMins}m ago`;
     if (diffHours < 24) return `${diffHours}h ago`;
     if (diffDays < 7) return `${diffDays}d ago`;
-    
+
     return time.toLocaleDateString('en-US', {
       month: 'short',
       day: 'numeric',
@@ -135,15 +138,15 @@ const safeJsonParse = (str, fallback = {}) => {
 
 const formatPriceRange = (productData) => {
   if (!productData) return 'N/A';
-  
+
   const minPrice = parseFloat(productData.min_price) || parseFloat(productData.discounted_price) || parseFloat(productData.price) || 0;
   const maxPrice = parseFloat(productData.max_price) || parseFloat(productData.price) || 0;
-  
+
   const toEUR = (val) => new Intl.NumberFormat('en-IE', { style: 'currency', currency: 'EUR' }).format(Number(val || 0));
   if (minPrice === maxPrice) {
     return toEUR(minPrice);
   }
-  
+
   return `${toEUR(minPrice)} - ${toEUR(maxPrice)}`;
 };
 
@@ -206,7 +209,7 @@ const ProductGallery = ({ product, isMobile }) => {
   if (processedPhotos.length === 0) {
     return (
       <div className={`${className} no-image`}>
-        <FiImage size={24} />
+        <FiImage size={22} />
       </div>
     );
   }
@@ -223,7 +226,7 @@ const ProductGallery = ({ product, isMobile }) => {
           }}
         />
         <div className="product-gallery-image-error">
-          <FiImage size={24} />
+          <FiImage size={22} />
         </div>
       </div>
 
@@ -253,11 +256,11 @@ const FileMessage = ({ files }) => {
       {imageFiles.map((file, index) => (
         <div key={`img-${index}`} className="file-message-image">
           <a href={file.url} target="_blank" rel="noopener noreferrer">
-            <img 
-              src={file.url} 
-              alt={file.name} 
-              onError={(e) => { 
-                e.target.style.display = 'none'; 
+            <img
+              src={file.url}
+              alt={file.name}
+              onError={(e) => {
+                e.target.style.display = 'none';
                 e.target.closest('.file-message-image').classList.add('error');
               }}
             />
@@ -328,7 +331,7 @@ const FilePreview = ({ files, onRemove }) => (
 const StatusBadge = ({ status, className = '' }) => (
   <span
     className={`status-badge ${className}`}
-    style={{ 
+    style={{
       background: 'rgba(0,0,0,0.3)',
       color: getStatusColor(status),
       border: `1px solid ${getStatusColor(status)}`
@@ -365,9 +368,9 @@ const InquiryListItem = React.memo(({ inquiry, isSelected, onSelect }) => {
           {formatTime(inquiry.last_activity || inquiry.created_at)}
         </span>
       </div>
-      
+
       <div className="item-row product">
-        <FiShoppingCart size={14} style={{color: THEME.colors.goldRaw}} />
+        <FiShoppingCart size={14} style={{ color: THEME.colors.goldRaw }} />
         <span className="item-product-name">{productData?.product_name}</span>
       </div>
 
@@ -375,10 +378,10 @@ const InquiryListItem = React.memo(({ inquiry, isSelected, onSelect }) => {
         <span className="item-inquiry-number">
           {inquiry.inquiry_number}
         </span>
-        
+
         {/* --- MODIFIED: Only show status badge if status is NEW --- */}
         {inquiry.status === 'new' && <StatusBadge status={inquiry.status} />}
-        
+
         {hasUnreadMessages && (
           <span className="admin-unread-badge">
             {inquiry.admin_unread_count}
@@ -393,9 +396,8 @@ const InquiryList = ({ inquiries, selectedInquiry, isLoading, onSelectInquiry })
   return (
     <div className="inquiry-list-container">
       {isLoading ? (
-        <div className="list-loading-placeholder">
-          <FiLoader size={24} className="spin" style={{color: THEME.colors.goldRaw}} />
-          <div style={{marginTop: '10px', color: THEME.colors.textSec}}>Loading inquiries...</div>
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 10, padding: '10px 0' }}>
+          {[1, 2, 3, 4, 5, 6].map((i) => <ListRowSkeleton key={i} thumbSize={42} lines={2} />)}
         </div>
       ) : inquiries.length > 0 ? (
         <AnimatePresence>
@@ -410,9 +412,9 @@ const InquiryList = ({ inquiries, selectedInquiry, isLoading, onSelectInquiry })
         </AnimatePresence>
       ) : (
         <div className="list-empty-placeholder">
-          <FiMessageSquare size={48} style={{color: THEME.colors.textSec, opacity: 0.5}} />
+          <FiMessageSquare size={45} style={{ color: THEME.colors.textSec, opacity: 0.5 }} />
           <h3 className="premium-text-silver">No inquiries found</h3>
-          <p style={{color: THEME.colors.textSec}}>Try adjusting your search filters</p>
+          <p style={{ color: THEME.colors.textSec }}>Try adjusting your search filters</p>
         </div>
       )}
     </div>
@@ -422,7 +424,7 @@ const InquiryList = ({ inquiries, selectedInquiry, isLoading, onSelectInquiry })
 const CustomerInfo = ({ inquiry }) => (
   <div className="context-card">
     <h3 className="context-card-title">
-      <FiUser style={{color: THEME.colors.goldRaw}}/> 
+      <FiUser style={{ color: THEME.colors.goldRaw }} />
       <span className="premium-text-silver">Customer Information</span>
     </h3>
     <div className="context-card-body">
@@ -460,7 +462,7 @@ const ProductInfo = ({
   return (
     <div className="context-card">
       <h3 className="context-card-title">
-        <FiShoppingCart style={{color: THEME.colors.goldRaw}}/> 
+        <FiShoppingCart style={{ color: THEME.colors.goldRaw }} />
         <span className="premium-text-silver">Product & Pricing</span>
       </h3>
       <div className="context-card-body">
@@ -482,11 +484,11 @@ const ProductInfo = ({
         {productDetail && (
           <div className="product-info-details">
             <div><strong>Material:</strong> {productDetail.material || 'N/A'}</div>
-            <br/>
+            <br />
             <div><strong>Care:</strong> {productDetail.care_instructions || 'N/A'}</div>
             {productDetail.features?.length > 0 && (
               <div>
-                <br/>
+                <br />
                 <strong>Features:</strong> {productDetail.features.slice(0, 2).join(', ')}...
               </div>
             )}
@@ -501,7 +503,7 @@ const ProductInfo = ({
             </span>
           </div>
           <div className="info-item-meta">
-            Size: {productData?.selectedSize || 'Customizable'} <br/><br/>
+            Size: {productData?.selectedSize || 'Customizable'} <br /><br />
             Original Price: {formatPriceRange(productData)}
           </div>
         </div>
@@ -538,7 +540,7 @@ const ChatInterface = ({
   const handleFileAttach = () => {
     const input = document.createElement('input');
     input.type = 'file';
-    input.accept = 'image/*,.pdf,.doc,.docx,.txt,.zip,.rar,.xls,.xlsx'; 
+    input.accept = 'image/*,.pdf,.doc,.docx,.txt,.zip,.rar,.xls,.xlsx';
     input.multiple = true;
     input.onchange = (e) => {
       const files = Array.from(e.target.files);
@@ -559,7 +561,7 @@ const ChatInterface = ({
 
     const messageToSend = newMessage.trim();
     const filesToSend = [...attachedFiles];
-    
+
     if (!messageToSend && filesToSend.length === 0) return;
 
     setNewMessage('');
@@ -570,14 +572,14 @@ const ChatInterface = ({
 
   return (
     <div className="chat-interface">
-      <div 
+      <div
         ref={messagesContainerRef}
         className="message-list"
       >
         {messages.length === 0 ? (
           <div className="chat-empty-placeholder">
-            <FiMessageSquare size={32} style={{color: THEME.colors.goldRaw, opacity: 0.5}}/>
-            <div style={{color: THEME.colors.textSec}}>No messages yet</div>
+            <FiMessageSquare size={30} style={{ color: THEME.colors.goldRaw, opacity: 0.5 }} />
+            <div style={{ color: THEME.colors.textSec }}>No messages yet</div>
             <div style={{ fontSize: '12px', marginTop: '5px', color: THEME.colors.textSec }}>Start the conversation</div>
           </div>
         ) : (
@@ -666,9 +668,9 @@ const InquiryDetail = ({
   if (!inquiry) {
     return (
       <div className="inquiry-detail-container placeholder">
-        <FiEye size={48} style={{color: THEME.colors.goldRaw, opacity: 0.5}}/>
+        <FiEye size={45} style={{ color: THEME.colors.goldRaw, opacity: 0.5 }} />
         <h3 className="premium-text-silver">Select an inquiry to view details</h3>
-        <p style={{color: THEME.colors.textSec}}>Click on an inquiry from the list to view its details and reply</p>
+        <p style={{ color: THEME.colors.textSec }}>Click on an inquiry from the list to view its details and reply</p>
       </div>
     );
   }
@@ -797,7 +799,7 @@ const AdminInquiry = () => {
         setSidebarOpen(false);
       }
     };
-    
+
     checkIfMobile();
     window.addEventListener('resize', checkIfMobile);
     return () => window.removeEventListener('resize', checkIfMobile);
@@ -814,11 +816,11 @@ const AdminInquiry = () => {
 
       if (response.ok) {
         const result = await response.json();
-        
+
         if (!suppressToast) {
           toast.success(`Status updated to ${getStatusText(newStatus)}`);
         }
-        
+
         return result;
       } else {
         throw new Error('Failed to update status in database');
@@ -831,6 +833,7 @@ const AdminInquiry = () => {
   };
 
   // REAL-TIME INQUIRY FETCHING
+  const loadMessagesRef = useRef(null);
   const fetchInquiries = useCallback(async (isManual = false) => {
     try {
       if (!isManual) setIsLoading(true);
@@ -839,7 +842,7 @@ const AdminInquiry = () => {
       if (!response.ok) throw new Error('Failed to fetch inquiries');
 
       const data = await response.json();
-      
+
       const processedInquiries = data.map(inquiry => {
         if (inquiry.messages && inquiry.messages.length > 0) {
           const lastMessage = inquiry.messages[inquiry.messages.length - 1];
@@ -855,15 +858,24 @@ const AdminInquiry = () => {
         return inquiry;
       });
 
-      // Filter out inquiries with no messages (empty/invalid)
+      // Custom-order conversations are handled in the Messages inbox, not here
+      const isCustomOrder = (inquiry) => {
+        const pd = inquiry.product_data || {};
+        return pd.isCustomOrder === true
+          || pd.customOrderId != null
+          || (typeof pd.product_name === 'string' && pd.product_name.startsWith('Custom Order'));
+      };
+
+      // Filter out inquiries with no messages (empty/invalid) and custom orders
       const sortedData = processedInquiries
         .filter(inquiry => inquiry.messages && inquiry.messages.length > 0)
+        .filter(inquiry => !isCustomOrder(inquiry))
         .sort((a, b) => new Date(b.last_activity) - new Date(a.last_activity));
-        
+
       setInquiries(sortedData);
 
       sortedData.forEach(inquiry => {
-        loadMessages(inquiry.id, inquiry.messages || []);
+        loadMessagesRef.current?.(inquiry.id, inquiry.messages || []);
       });
 
     } catch (error) {
@@ -898,6 +910,7 @@ const AdminInquiry = () => {
       }));
     }
   }, []);
+  loadMessagesRef.current = loadMessages;
 
   useEffect(() => {
     fetchInquiries(false);
@@ -947,9 +960,9 @@ const AdminInquiry = () => {
 
     const handleInquiryUpdated = (data) => {
       console.log('Inquiry updated via socket:', data);
-      
-      setInquiries(prev => 
-        prev.map(inq => 
+
+      setInquiries(prev =>
+        prev.map(inq =>
           inq.id === data.inquiryId
             ? { ...inq, status: data.status, last_activity: data.last_activity }
             : inq
@@ -964,9 +977,9 @@ const AdminInquiry = () => {
 
     const handleStatusUpdated = (data) => {
       console.log('Status updated via socket:', data);
-      
-      setInquiries(prev => 
-        prev.map(inq => 
+
+      setInquiries(prev =>
+        prev.map(inq =>
           inq.id === data.inquiryId
             ? { ...inq, status: data.status }
             : inq
@@ -1003,8 +1016,8 @@ const AdminInquiry = () => {
       if (data.success && data.message && data.temporaryId) {
         setMessages(prev => {
           const existingMessages = prev[data.message.inquiryId] || [];
-          const updatedMessages = existingMessages.map(msg => 
-            msg.temporaryId === data.temporaryId 
+          const updatedMessages = existingMessages.map(msg =>
+            msg.temporaryId === data.temporaryId
               ? { ...data.message, id: data.message.id }
               : msg
           );
@@ -1024,7 +1037,7 @@ const AdminInquiry = () => {
       }
     };
 
-    
+
 
     // Socket event listeners
     socket.on('connect', () => {
@@ -1090,12 +1103,12 @@ const AdminInquiry = () => {
   const handleStatusUpdate = useCallback(async (inquiryId, newStatus, suppressToast = false) => {
     try {
       await updateInquiryStatus(inquiryId, newStatus, suppressToast);
-      
+
       // The real update will come via Socket.IO, but we update locally for immediate feedback
       setInquiries(prev => prev.map(inq =>
         inq.id === inquiryId ? { ...inq, status: newStatus, last_activity: new Date().toISOString() } : inq
       ));
-      
+
     } catch (error) {
       console.error('Status update failed:', error);
     }
@@ -1112,7 +1125,7 @@ const AdminInquiry = () => {
     if (inquiry.product_id) {
       loadProductDetails(inquiry.product_id);
     }
-    
+
     if (!messagesRef.current[inquiry.id] || messagesRef.current[inquiry.id].length === 0) {
       loadMessages(inquiry.id);
     }
@@ -1127,7 +1140,7 @@ const AdminInquiry = () => {
     setSelectedInquiryId(null);
   }, []);
 
-  
+
 
   const sendMessage = useCallback(async (inquiryId, messageText, files = []) => {
     if ((!messageText.trim() && files.length === 0) || !inquiryId) return;
@@ -1153,17 +1166,17 @@ const AdminInquiry = () => {
 
     try {
       let uploadedFiles = [];
-      
+
       if (files.length > 0) {
         const formData = new FormData();
         files.forEach(file => formData.append('files', file));
-        
+
         const uploadResponse = await apiFetch(`/api/inquiries/${inquiryId}/upload`, {
           method: 'POST',
           credentials: 'include',
           body: formData
         });
-        
+
         if (uploadResponse.ok) {
           uploadedFiles = (await uploadResponse.json()).files || [];
         } else {
@@ -1184,7 +1197,7 @@ const AdminInquiry = () => {
       if (currentInquiry && (currentInquiry.status === 'new' || currentInquiry.status === 'pending')) {
         await handleStatusUpdate(inquiryId, 'processing', true);
       }
-        
+
     } catch (error) {
       console.error('Error sending message:', error);
       setMessages(prev => ({
@@ -1217,17 +1230,17 @@ const AdminInquiry = () => {
 
   const showList = !isMobile || (isMobile && !selectedInquiryId);
   const showDetail = !isMobile || (isMobile && selectedInquiryId);
-  
+
   return (
     <div className="inquiry-container">
       {/* Mobile Header */}
       {isMobile && (
         <div className="mobile-header">
-          <button 
+          <button
             className="mobile-menu-button"
             onClick={() => setSidebarOpen(!sidebarOpen)}
           >
-            {sidebarOpen ? <FiClose size={24} /> : <FiMenu size={24} />}
+            {sidebarOpen ? <FiClose size={22} /> : <FiMenu size={22} />}
           </button>
           <h1 className="mobile-title">
             <FiMessageSquare />
@@ -1245,7 +1258,7 @@ const AdminInquiry = () => {
               animate={{ opacity: 1, y: 0 }}
               transition={{ duration: 0.5 }}
             >
-              <FiMessageSquare style={{color: THEME.colors.goldRaw, marginRight: '10px'}}/>
+              <FiMessageSquare style={{ color: THEME.colors.goldRaw, marginRight: '10px' }} />
               Customer Inquiries
               <span style={{ fontSize: '0.5rem', marginLeft: '10px', color: THEME.colors.goldRaw }}>
                 Real-time
@@ -1256,7 +1269,7 @@ const AdminInquiry = () => {
 
         <div className="inquiry-filters">
           <div className="search-wrapper">
-            <FiSearch style={{color: THEME.colors.goldRaw}} />
+            <FiSearch style={{ color: THEME.colors.goldRaw }} />
             <input
               type="text"
               placeholder="Search by inquiry #, customer..."
@@ -1265,23 +1278,23 @@ const AdminInquiry = () => {
               onChange={(e) => setSearchTerm(e.target.value)}
             />
           </div>
-          <div style={{display: 'flex', gap:'10px'}}>
+          <div style={{ display: 'flex', gap: '10px' }}>
 
-          <select
-            className="inquiry-status-filter"
-            value={filterStatus}
-            onChange={(e) => setFilterStatus(e.target.value)}
-          >
-            <option value="all">All Status</option>
-            <option value="new">New Inquiry</option>
-          </select>
-          <button
-            className="inquiry-refresh-button premium-btn-gold"
-            onClick={manualRefresh}
-            disabled={isManualRefresh}
-          >
-            <FiRefreshCw className={isManualRefresh ? 'spin' : ''} />
-          </button>
+            <select
+              className="inquiry-status-filter"
+              value={filterStatus}
+              onChange={(e) => setFilterStatus(e.target.value)}
+            >
+              <option value="all">All Status</option>
+              <option value="new">New Inquiry</option>
+            </select>
+            <button
+              className="inquiry-refresh-button premium-btn-gold"
+              onClick={manualRefresh}
+              disabled={isManualRefresh}
+            >
+              <FiRefreshCw className={isManualRefresh ? 'spin' : ''} />
+            </button>
           </div>
 
         </div>
@@ -1406,7 +1419,7 @@ const AdminInquiry = () => {
             top: 0;
             left: 0;
             right: 0;
-            height: 60px;
+            height: 56px;
             background: ${THEME.colors.glassBg};
             backdrop-filter: blur(10px);
             border-bottom: 1px solid ${THEME.colors.glassBorder};
@@ -1445,7 +1458,7 @@ const AdminInquiry = () => {
           /* --- FIXED LAYOUT STYLES --- */
           .inquiry-main-content {
             flex: 1; /* Fill available space */
-            /* margin-left: 250px; REMOVED per request */
+            /* margin-left: 233px; REMOVED per request */
             padding: 2rem;
             background-color: ${THEME.colors.bg};
             display: flex;
@@ -1523,7 +1536,7 @@ const AdminInquiry = () => {
           }
           
           .inquiry-list-panel {
-            flex: 0 0 350px;
+            flex: 0 0 326px;
             display: flex;
             flex-direction: column;
             height: 100%; /* Fill parent height */
@@ -1695,7 +1708,7 @@ const AdminInquiry = () => {
           }
           
           .context-sidebar {
-            flex: 0 0 320px;
+            flex: 0 0 298px;
             display: flex;
             flex-direction: column;
             overflow: hidden;
@@ -1741,8 +1754,8 @@ const AdminInquiry = () => {
             margin-bottom: 12px;
           }
           .product-info-gallery {
-            width: 60px;
-            height: 60px;
+            width: 56px;
+            height: 56px;
             flex-shrink: 0;
           }
           .product-gallery {
@@ -1880,8 +1893,8 @@ const AdminInquiry = () => {
             background: rgba(255, 255, 255, 0.05);
             border: 1px solid ${THEME.colors.glassBorder};
             border-radius: 50%;
-            width: 40px;
-            height: 40px;
+            width: 37px;
+            height: 37px;
             display: flex;
             align-items: center;
             justify-content: center;
@@ -1910,7 +1923,7 @@ const AdminInquiry = () => {
             padding: 12px 15px;
             background: rgba(0, 0, 0, 0.3);
             border: 1px solid ${THEME.colors.glassBorder};
-            border-radius: 25px;
+            border-radius: 23px;
             color: #fff;
             font-size: 15px;
             outline: none;
@@ -1939,7 +1952,7 @@ const AdminInquiry = () => {
             gap: 6px;
             padding: 6px 10px;
             background: rgba(255, 255, 255, 0.1);
-            border-radius: 20px;
+            border-radius: 19px;
             font-size: 0.75rem;
             border: 1px solid ${THEME.colors.glassBorder};
           }
@@ -1989,13 +2002,13 @@ const AdminInquiry = () => {
               margin-left: 0;
               padding: 1rem;
               width: 100vw;
-              height: calc(100vh - 60px);
-              margin-top: 60px;
+              height: calc(100vh - 56px);
+              margin-top: 56px;
             }
 
             .inquiry-layout {
               flex-direction: column;
-              height: calc(100vh - 140px);
+              height: calc(100vh - 130px);
               position: relative;
             }
             .inquiry-list-panel, .inquiry-detail-panel {

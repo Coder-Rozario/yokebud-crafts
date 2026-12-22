@@ -1,6 +1,6 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { Link, useLocation } from 'react-router-dom';
-import { FiMenu, FiX, FiGrid, FiShoppingCart, FiBox, FiUpload, FiMail, FiMessageSquare, FiTrendingUp, FiLock, FiLogOut } from 'react-icons/fi';
+import { FiMenu, FiX, FiGrid, FiShoppingCart, FiBox, FiUpload, FiMail, FiMessageSquare, FiTrendingUp, FiLock, FiLogOut, FiBell, FiTag, FiVideo, FiFileText } from 'react-icons/fi';
 import { apiFetch } from '../../utils/api';
 
 const AdminSidebar = ({ activeTab, setActiveTab, messagesUnreadCount, inquiriesUnreadCount, unreadCount }) => {
@@ -9,6 +9,7 @@ const AdminSidebar = ({ activeTab, setActiveTab, messagesUnreadCount, inquiriesU
   const [localUnread, setLocalUnread] = useState({ messages: 0, inquiries: 0 });
   const [newOrderCount, setNewOrderCount] = useState(0);
   const location = useLocation();
+  const navItemsRef = useRef([]);
 
   useEffect(() => {
     const handleResize = () => setIsMobile(window.innerWidth < 768);
@@ -19,11 +20,11 @@ const AdminSidebar = ({ activeTab, setActiveTab, messagesUnreadCount, inquiriesU
 
   // Auto-set activeTab based on current path
   useEffect(() => {
-    const currentItem = navItems.find((item) => location.pathname === item.path);
+    const currentItem = navItemsRef.current.find((item) => location.pathname === item.path);
     if (currentItem && currentItem.key !== activeTab) {
       setActiveTab(currentItem.key);
     }
-  }, [location.pathname]);
+  }, [location.pathname, activeTab, setActiveTab]);
 
   // Unread counts logic (kept exactly as before)
   useEffect(() => {
@@ -41,6 +42,11 @@ const AdminSidebar = ({ activeTab, setActiveTab, messagesUnreadCount, inquiriesU
           if (Array.isArray(inquiriesData)) {
             const attentionIds = new Set();
             inquiriesData.forEach((inq) => {
+              const pd = (inq && inq.product_data) || {};
+              const isCustomOrder = pd.isCustomOrder === true
+                || pd.customOrderId != null
+                || (typeof pd.product_name === 'string' && pd.product_name.startsWith('Custom Order'));
+              if (isCustomOrder) return;
               const hasUnread = (inq && (inq.admin_unread_count || 0) > 0);
               const isNew = (inq && (inq.status === 'new'));
               if (hasUnread || isNew) attentionIds.add(inq.id);
@@ -91,12 +97,16 @@ const AdminSidebar = ({ activeTab, setActiveTab, messagesUnreadCount, inquiriesU
     { label: 'Inquiries', icon: <FiMessageSquare />, path: '/admin/AdminInquiry', key: 'inquiries' },
     { label: 'Messages', icon: <FiMail />, path: '/admin/messages', key: 'messages' },
     { label: 'Products', icon: <FiBox />, path: '/admin/products', key: 'products' },
-    { label: 'Upload', icon: <FiUpload />, path: '/admin/upload', key: 'upload' },
+    { label: 'Promo Codes', icon: <FiTag />, path: '/admin/promo-codes', key: 'promo-codes' },
     { label: 'Upload Blog', icon: <FiUpload />, path: '/admin/blog', key: 'blog' },
+    { label: 'Popups', icon: <FiBell />, path: '/admin/popups', key: 'popups' },
+    { label: 'Videos', icon: <FiVideo />, path: '/admin/videos', key: 'videos' },
+
     { label: 'SEO Footer', icon: <FiTrendingUp />, path: '/admin/seo', key: 'seo' },
     { label: 'Sitemap', icon: <FiBox />, path: '/admin/sitemap', key: 'sitemap' },
     { label: 'Analytics', icon: <FiTrendingUp />, path: 'https://analytics.google.com/analytics/web/', key: 'analytics', external: true },
   ];
+  navItemsRef.current = navItems;
 
   // --- Premium Styles ---
   const styles = {
@@ -105,14 +115,14 @@ const AdminSidebar = ({ activeTab, setActiveTab, messagesUnreadCount, inquiriesU
       backdropFilter: 'blur(16px)',
       WebkitBackdropFilter: 'blur(16px)',
       height: '100vh',
-      width: isMobile ? '280px' : '260px',
+      width: isMobile ? '260px' : '242px',
       padding: isMobile && !sidebarOpen ? '0' : '2rem 1.2rem',
       position: 'fixed',
       left: 0,
       top: 0,
       zIndex: 1000,
       borderRight: '1px solid rgba(255, 255, 255, 0.08)',
-      boxShadow: '4px 0 30px rgba(0, 0, 0, 0.4)',
+      boxShadow: '4px 0 28px rgba(0, 0, 0, 0.4)',
       transition: 'all 0.4s cubic-bezier(0.16, 1, 0.3, 1)',
       transform: isMobile && !sidebarOpen ? 'translateX(-100%)' : 'translateX(0)',
       pointerEvents: isMobile && !sidebarOpen ? 'none' : 'auto',
@@ -163,8 +173,8 @@ const AdminSidebar = ({ activeTab, setActiveTab, messagesUnreadCount, inquiriesU
       backdropFilter: 'blur(4px)',
     },
     overlay: {
-        position: 'fixed', inset: 0, background: 'rgba(0,0,0,0.5)', backdropFilter: 'blur(2px)', 
-        zIndex: 999, display: isMobile && sidebarOpen ? 'block' : 'none'
+      position: 'fixed', inset: 0, background: 'rgba(0,0,0,0.5)', backdropFilter: 'blur(2px)',
+      zIndex: 999, display: isMobile && sidebarOpen ? 'block' : 'none'
     }
   };
 
@@ -176,8 +186,8 @@ const AdminSidebar = ({ activeTab, setActiveTab, messagesUnreadCount, inquiriesU
     borderRadius: '12px',
     textDecoration: 'none',
     color: isActive ? '#fff' : '#a1a1aa', // Zinc-400 for inactive
-    background: isActive 
-      ? 'linear-gradient(90deg, rgba(245, 158, 11, 0.15) 0%, rgba(245, 158, 11, 0.05) 100%)' 
+    background: isActive
+      ? 'linear-gradient(90deg, rgba(245, 158, 11, 0.15) 0%, rgba(245, 158, 11, 0.05) 100%)'
       : 'transparent',
     border: '1px solid',
     borderColor: isActive ? 'rgba(245, 158, 11, 0.2)' : 'transparent',
@@ -192,10 +202,10 @@ const AdminSidebar = ({ activeTab, setActiveTab, messagesUnreadCount, inquiriesU
     display: 'inline-flex',
     alignItems: 'center',
     justifyContent: 'center',
-    minWidth: '20px',
-    height: '20px',
+    minWidth: '19px',
+    height: '19px',
     padding: '0 6px',
-    borderRadius: '99px',
+    borderRadius: '92px',
     background: '#EF4444', // Red-500
     color: '#fff',
     fontSize: '0.7rem',
@@ -207,7 +217,7 @@ const AdminSidebar = ({ activeTab, setActiveTab, messagesUnreadCount, inquiriesU
     <>
       {/* Global Admin Scrollbar Styles - Ensures consistency across all tabs */}
       <style>{`
-        ::-webkit-scrollbar { width: 8px; height: 8px; }
+        ::-webkit-scrollbar { width: 8px; height: 0px; }
         ::-webkit-scrollbar-track { background: #18181B; }
         ::-webkit-scrollbar-thumb { background: #3F3F46; border-radius: 4px; }
         ::-webkit-scrollbar-thumb:hover { background: #52525B; }
@@ -219,12 +229,12 @@ const AdminSidebar = ({ activeTab, setActiveTab, messagesUnreadCount, inquiriesU
 
       {/* Mobile Toggle */}
       {isMobile && (
-        <motion.div 
-            style={styles.menuToggle} 
-            onClick={() => setSidebarOpen(!sidebarOpen)}
-            whileTap={{ scale: 0.95 }}
+        <motion.div
+          style={styles.menuToggle}
+          onClick={() => setSidebarOpen(!sidebarOpen)}
+          whileTap={{ scale: 0.95 }}
         >
-          {sidebarOpen ? <FiX size={22} /> : <FiMenu size={22} />}
+          {sidebarOpen ? <FiX size={20} /> : <FiMenu size={20} />}
         </motion.div>
       )}
 
@@ -242,7 +252,7 @@ const AdminSidebar = ({ activeTab, setActiveTab, messagesUnreadCount, inquiriesU
         <div style={styles.navContainer}>
           {navItems.map((item) => {
             const isActive = activeTab === item.key;
-            
+
             // Determine badge count
             let badgeCount = 0;
             if (item.key === 'orders') badgeCount = newOrderCount;
@@ -250,9 +260,9 @@ const AdminSidebar = ({ activeTab, setActiveTab, messagesUnreadCount, inquiriesU
             if (item.key === 'inquiries') badgeCount = resolvedInquiriesUnread;
 
             const LinkComponent = item.external ? 'a' : Link;
-            const linkProps = item.external 
-              ? { href: item.path, target: '_blank', rel: 'noopener noreferrer' } 
-              : { to: item.path };
+            const linkProps = item.external
+              ? { href: item.path, target: '_blank', rel: 'noopener noreferrer' }
+              : { to: { pathname: item.path, state: item.state || null } };
 
             return (
               <LinkComponent
@@ -264,33 +274,33 @@ const AdminSidebar = ({ activeTab, setActiveTab, messagesUnreadCount, inquiriesU
                   if (isMobile) setSidebarOpen(false);
                 }}
                 onMouseEnter={(e) => {
-                    if (!isActive) {
-                        e.currentTarget.style.backgroundColor = 'rgba(255, 255, 255, 0.03)';
-                        e.currentTarget.style.color = '#e4e4e7';
-                    }
+                  if (!isActive) {
+                    e.currentTarget.style.backgroundColor = 'rgba(255, 255, 255, 0.03)';
+                    e.currentTarget.style.color = '#e4e4e7';
+                  }
                 }}
                 onMouseLeave={(e) => {
-                    if (!isActive) {
-                        e.currentTarget.style.backgroundColor = 'transparent';
-                        e.currentTarget.style.color = '#a1a1aa';
-                    }
+                  if (!isActive) {
+                    e.currentTarget.style.backgroundColor = 'transparent';
+                    e.currentTarget.style.color = '#a1a1aa';
+                  }
                 }}
               >
                 {/* Active Indicator Line */}
                 {isActive && (
-                    <div style={{
-                        position: 'absolute', left: 0, top: '50%', transform: 'translateY(-50%)',
-                        width: '4px', height: '60%', background: '#F59E0B',
-                        borderTopRightRadius: '4px', borderBottomRightRadius: '4px',
-                        boxShadow: '0 0 8px rgba(245, 158, 11, 0.5)'
-                    }} />
+                  <div style={{
+                    position: 'absolute', left: 0, top: '50%', transform: 'translateY(-50%)',
+                    width: '4px', height: '60%', background: '#F59E0B',
+                    borderTopRightRadius: '4px', borderBottomRightRadius: '4px',
+                    boxShadow: '0 0 8px rgba(245, 158, 11, 0.5)'
+                  }} />
                 )}
 
                 <span style={{ fontSize: '1.2rem', display: 'flex', color: isActive ? '#F59E0B' : 'inherit' }}>
-                    {item.icon}
+                  {item.icon}
                 </span>
                 <span style={{ marginLeft: '1rem' }}>{item.label}</span>
-                
+
                 {badgeCount > 0 && (
                   <span style={badgeStyle}>{badgeCount}</span>
                 )}
@@ -304,26 +314,26 @@ const AdminSidebar = ({ activeTab, setActiveTab, messagesUnreadCount, inquiriesU
           <button
             onClick={handleLogout}
             style={{
-                width: '100%',
-                display: 'flex',
-                alignItems: 'center',
-                padding: '0.9rem 1.1rem',
-                borderRadius: '12px',
-                background: 'rgba(239, 68, 68, 0.1)',
-                border: '1px solid rgba(239, 68, 68, 0.2)',
-                color: '#EF4444',
-                fontSize: '0.95rem',
-                fontWeight: '600',
-                cursor: 'pointer',
-                transition: 'all 0.2s',
+              width: '100%',
+              display: 'flex',
+              alignItems: 'center',
+              padding: '0.9rem 1.1rem',
+              borderRadius: '12px',
+              background: 'rgba(239, 68, 68, 0.1)',
+              border: '1px solid rgba(239, 68, 68, 0.2)',
+              color: '#EF4444',
+              fontSize: '0.95rem',
+              fontWeight: '600',
+              cursor: 'pointer',
+              transition: 'all 0.2s',
             }}
             onMouseEnter={(e) => {
-                e.currentTarget.style.background = 'rgba(239, 68, 68, 0.2)';
-                e.currentTarget.style.transform = 'translateY(-2px)';
+              e.currentTarget.style.background = 'rgba(239, 68, 68, 0.2)';
+              e.currentTarget.style.transform = 'translateY(-2px)';
             }}
             onMouseLeave={(e) => {
-                e.currentTarget.style.background = 'rgba(239, 68, 68, 0.1)';
-                e.currentTarget.style.transform = 'translateY(0)';
+              e.currentTarget.style.background = 'rgba(239, 68, 68, 0.1)';
+              e.currentTarget.style.transform = 'translateY(0)';
             }}
           >
             <FiLogOut style={{ fontSize: '1.2rem', marginRight: '0.8rem' }} />
@@ -337,16 +347,16 @@ const AdminSidebar = ({ activeTab, setActiveTab, messagesUnreadCount, inquiriesU
 
 // Add Framer Motion Wrapper for basic animation if not using 'framer-motion' elsewhere
 const motion = {
-    div: ({ children, style, onClick, whileTap }) => (
-        <div 
-            style={{...style, transition: 'transform 0.1s'}} 
-            onClick={onClick}
-            onMouseDown={(e) => e.currentTarget.style.transform = `scale(${whileTap?.scale || 1})`}
-            onMouseUp={(e) => e.currentTarget.style.transform = 'scale(1)'}
-        >
-            {children}
-        </div>
-    )
+  div: ({ children, style, onClick, whileTap }) => (
+    <div
+      style={{ ...style, transition: 'transform 0.1s' }}
+      onClick={onClick}
+      onMouseDown={(e) => e.currentTarget.style.transform = `scale(${whileTap?.scale || 1})`}
+      onMouseUp={(e) => e.currentTarget.style.transform = 'scale(1)'}
+    >
+      {children}
+    </div>
+  )
 };
 
 export default AdminSidebar;
