@@ -1913,13 +1913,17 @@ const sendMail = async (mailOptions) => {
     throw new Error('No email provider configured. Set SMTP_* or BREVO_API_KEY.');
   }
 
-  // Remember whichever provider last succeeded so a broken provider is not
-  // retried on every single send.
-  providers.sort((a, b) => {
-    if (a.name === preferredEmailProvider) return -1;
-    if (b.name === preferredEmailProvider) return 1;
-    return 0;
-  });
+  // Order the providers: the explicitly configured one (EMAIL_PROVIDER) first,
+  // then whichever provider last succeeded, so a blocked relay (e.g. SMTP) does
+  // not stall every send before the working provider is reached.
+  const configuredProvider = String(process.env.EMAIL_PROVIDER || '').toLowerCase();
+  const providerRank = (name) => {
+    if (configuredProvider === 'brevo-api' && name === 'brevo') return 0;
+    if (configuredProvider === 'smtp' && name === 'smtp') return 0;
+    if (name === preferredEmailProvider) return 1;
+    return 2;
+  };
+  providers.sort((a, b) => providerRank(a.name) - providerRank(b.name));
 
   const failures = [];
   for (const provider of providers) {
@@ -8715,10 +8719,11 @@ async function finalizePaidStripeSession(session) {
       timestamp: new Date().toISOString()
     });
 
-    // Send order emails exactly once per finalized paid order:
-    //  - customer order confirmation
-    //  - admin new-order notification
-    // Failures are logged but never break the payment/checkout response.
+    // Send order emails exactly once per finalized paid order. Failures are
+    // logged but never break the payment/checkout response:
+    //  - admin new-order notification: sent immediately
+    //  - customer order confirmation: sent 2s later, after the order row is
+    //    guaranteed to be committed and visible
     try {
       const emailCustomer = data.customer || {};
       const customerInfo = {
@@ -8732,14 +8737,22 @@ async function finalizePaidStripeSession(session) {
       };
       const emailItems = Array.isArray(data.items) ? data.items : [];
       const emailTotals = { subtotal, shipping, tax, discount, total, currency };
+
+      sendAdminNewOrderEmail(orderId, customerInfo, emailItems, emailTotals)
+        .then((ok) => {
+          if (!ok) console.warn(`⚠️ Admin new order email was not delivered for order #${orderId}`);
+        });
+
       if (customerInfo.email) {
-        sendOrderConfirmationEmail(orderId, customerInfo, emailItems, emailTotals)
-          .catch((err) => console.error('Order confirmation email error:', err?.message || err));
+        setTimeout(() => {
+          sendOrderConfirmationEmail(orderId, customerInfo, emailItems, emailTotals)
+            .then((ok) => {
+              if (!ok) console.warn(`⚠️ Order confirmation email was not delivered for order #${orderId}`);
+            });
+        }, 2000);
       } else {
         console.warn(`⚠️ Order #${orderId} confirmation email skipped: customer email missing`);
       }
-      sendAdminNewOrderEmail(orderId, customerInfo, emailItems, emailTotals)
-        .catch((err) => console.error('Admin new order email error:', err?.message || err));
     } catch (emailErr) {
       console.error('Order email dispatch error:', emailErr?.message || emailErr);
     }
