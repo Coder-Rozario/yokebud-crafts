@@ -12278,14 +12278,11 @@ io.on('connection', (socket) => {
       const inquiry = inquiries[0];
       const currentMessages = JSON.parse(inquiry.messages || '[]');
 
-      // Duplicate check: block identical content from same sender within 60s
-      const lastMsg = currentMessages[currentMessages.length - 1];
-      const isDup = lastMsg && lastMsg.sender_type === senderType &&
-        (String(lastMsg.message || '').trim() === String(message || '').trim()) &&
-        (Math.abs(new Date(lastMsg.timestamp).getTime() - Date.now()) < 60000);
-      if (isDup) {
+      // Guard against a re-emitted payload with the same client temporaryId (e.g. socket retry),
+      // without blocking legitimate repeated messages ("hi", "hi").
+      if (temporaryId && currentMessages.some((m) => m.temporaryId === temporaryId)) {
         connection.release();
-        socket.emit('message_error', { error: 'Duplicate message detected', temporaryId, duplicate: true });
+        socket.emit('message_sent', { success: true, message: currentMessages.find((m) => m.temporaryId === temporaryId), temporaryId });
         return;
       }
 
@@ -12297,7 +12294,8 @@ io.on('connection', (socket) => {
         files: files,
         timestamp: new Date().toISOString(),
         is_read: senderType === 'admin',
-        status: 'delivered'
+        status: 'delivered',
+        temporaryId: temporaryId || null
       };
 
       // Add to messages array
@@ -12805,7 +12803,7 @@ app.get('/api/inquiries/user/:userId', async (req, res) => {
 
     const parsedInquiries = inquiries.map(inquiry => ({
       ...inquiry,
-      product_data: JSON.parse(inquiry.product_data),
+      product_data: inquiry.product_data ? JSON.parse(inquiry.product_data) : {},
       messages: JSON.parse(inquiry.messages || '[]'),
       price_data: inquiry.price_data ? JSON.parse(inquiry.price_data) : null
     }));
@@ -12850,7 +12848,7 @@ app.get('/api/inquiries/:inquiryId', async (req, res) => {
     const inquiry = inquiries[0];
     const parsedInquiry = {
       ...inquiry,
-      product_data: JSON.parse(inquiry.product_data),
+      product_data: inquiry.product_data ? JSON.parse(inquiry.product_data) : {},
       messages: JSON.parse(inquiry.messages || '[]'),
       price_data: inquiry.price_data ? JSON.parse(inquiry.price_data) : null
     };
