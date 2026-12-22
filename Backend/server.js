@@ -1817,6 +1817,8 @@ const isSmtpConfigured = () => {
 };
 
 let smtpTransport = null;
+// Last provider that successfully delivered a mail; tried first on the next send.
+let preferredEmailProvider = null;
 const getSmtpTransport = () => {
   if (smtpTransport) return smtpTransport;
   const port = process.env.SMTP_PORT ? parseInt(process.env.SMTP_PORT, 10) : 587;
@@ -1828,7 +1830,12 @@ const getSmtpTransport = () => {
     auth: {
       user: process.env.SMTP_USER,
       pass: process.env.SMTP_PASS
-    }
+    },
+    // Bound the attempt so a broken/unreachable relay fails fast instead of
+    // stalling the request (keeps the API-fallback path responsive).
+    connectionTimeout: 10000,
+    greetingTimeout: 10000,
+    socketTimeout: 20000
   });
   return smtpTransport;
 };
@@ -1868,45 +1875,69 @@ const sendMail = async (mailOptions) => {
   if (!toList || toList.length === 0 || !toList[0]?.email) {
     throw new Error('Email recipient is missing.');
   }
+  const replyTo = mailOptions.replyTo ? parseAddress(mailOptions.replyTo) : undefined;
   const payload = {
     sender,
     to: toList,
     subject: mailOptions.subject || '',
     htmlContent: mailOptions.html || '',
     textContent: mailOptions.text || undefined,
-    replyTo: mailOptions.replyTo ? parseAddress(mailOptions.replyTo) : undefined
+    replyTo
   };
 
-  const canUseBrevo = !!(process.env.BREVO_API_KEY && String(process.env.BREVO_API_KEY).trim());
-  let lastError = null;
+  const smtpTo = toList.map(t => t.email).join(', ');
 
-  if (canUseBrevo) {
-    try {
-      const res = await brevoEmailApi.sendTransacEmail(payload);
-      return { ok: true, provider: 'brevo', res };
-    } catch (error) {
-      lastError = error;
-      console.error('❌ Brevo send error:', getBrevoErrorDetails(error));
-    }
-  } else {
-    lastError = new Error('BREVO_API_KEY is missing');
-  }
-
+  // Build the available providers. The SMTP relay (the app's current email system)
+  // is tried first; the Brevo API stays as a fallback so nothing regresses.
+  const providers = [];
   if (isSmtpConfigured()) {
-    const transport = getSmtpTransport();
-    const smtpTo = toList.map(t => t.email).join(', ');
-    const smtpMail = {
-      from: `${sender.name} <${sender.email}>`,
-      to: smtpTo,
-      subject: payload.subject,
-      html: payload.htmlContent,
-      text: payload.textContent
-    };
-    const res = await transport.sendMail(smtpMail);
-    return { ok: true, provider: 'smtp', res };
+    providers.push({
+      name: 'smtp',
+      send: () => getSmtpTransport().sendMail({
+        from: `${sender.name} <${sender.email}>`,
+        to: smtpTo,
+        subject: payload.subject,
+        html: payload.htmlContent,
+        text: payload.textContent,
+        replyTo: replyTo ? `${replyTo.name} <${replyTo.email}>` : undefined
+      })
+    });
+  }
+  if (process.env.BREVO_API_KEY && String(process.env.BREVO_API_KEY).trim()) {
+    providers.push({
+      name: 'brevo',
+      send: () => brevoEmailApi.sendTransacEmail(payload)
+    });
+  }
+  if (providers.length === 0) {
+    throw new Error('No email provider configured. Set SMTP_* or BREVO_API_KEY.');
   }
 
-  throw lastError || new Error('Email send failed');
+  // Remember whichever provider last succeeded so a broken provider is not
+  // retried on every single send.
+  providers.sort((a, b) => {
+    if (a.name === preferredEmailProvider) return -1;
+    if (b.name === preferredEmailProvider) return 1;
+    return 0;
+  });
+
+  const failures = [];
+  for (const provider of providers) {
+    try {
+      const res = await provider.send();
+      preferredEmailProvider = provider.name;
+      console.log(`📧 Email sent via ${provider.name} to ${smtpTo} ("${payload.subject}")`);
+      return { ok: true, provider: provider.name, res };
+    } catch (error) {
+      const details = provider.name === 'brevo'
+        ? getBrevoErrorDetails(error)
+        : { message: error?.message, code: error?.code, response: error?.response };
+      console.error(`❌ Email send via ${provider.name} failed:`, details);
+      failures.push(`${provider.name}: ${error?.message || error}`);
+    }
+  }
+
+  throw new Error(`Email send failed (${failures.join(' | ')})`);
 };
 
 const EMAIL_THEME = {
@@ -11670,9 +11701,10 @@ app.put('/api/admin/custom-laser-orders/:id', requireAdminAuth, async (req, res)
 
     const statusChanged = status !== undefined && String(status) !== String(previous.status);
     const priceChanged = price !== undefined && Number(price ? parseFloat(price) : 0) !== Number(previous.price || 0);
-    const checkoutActivated = checkout_active !== undefined
-      && Boolean(checkout_active)
-      && !Boolean(previous.checkout_active);
+    // An explicit checkout activation is treated as an event even when the order was
+    // already active, so re-saving the checkout still notifies the customer.
+    const checkoutActivated = checkout_active !== undefined && Boolean(checkout_active);
+    const shouldNotifyCustomer = statusChanged || priceChanged || checkoutActivated;
 
     res.json({ success: true, message: 'Custom laser order updated successfully' });
 
@@ -11687,9 +11719,13 @@ app.put('/api/admin/custom-laser-orders/:id', requireAdminAuth, async (req, res)
     });
 
     // Notify the customer when something meaningful changed
-    if ((statusChanged || priceChanged || checkoutActivated) && updated) {
-      sendCustomLaserOrderUpdateEmail(updated, { statusChanged, priceChanged, checkoutActivated })
-        .catch(err => console.error('Custom order update email error:', err?.message || err));
+    if (shouldNotifyCustomer && updated) {
+      if (!updated.email) {
+        console.warn(`⚠️ Custom order #${id} update email skipped: customer email missing`);
+      } else {
+        sendCustomLaserOrderUpdateEmail(updated, { statusChanged, priceChanged, checkoutActivated })
+          .catch(err => console.error('Custom order update email error:', err?.message || err));
+      }
     }
   } catch (err) {
     if (conn) conn.release();
