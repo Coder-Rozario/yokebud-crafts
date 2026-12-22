@@ -2512,7 +2512,7 @@ const renderAccountWelcomeEmail = (name) => {
 
 // 2. ORDER CONFIRMATION EMAIL
 const renderOrderConfirmationEmail = (orderId, customerInfo, items, totals) => {
-  const viewOrdersUrl = `${PUBLIC_SITE_URL}/UserProfile`;
+  const viewOrdersUrl = `${PUBLIC_SITE_URL}/UserProfile/orders`;
   const downloadUrl = `${PUBLIC_SITE_URL}/Checkout?orderId=${encodeURIComponent(orderId)}&download=invoice`;
 
   const itemsHtml = `
@@ -2587,9 +2587,19 @@ const renderOrderConfirmationEmail = (orderId, customerInfo, items, totals) => {
         </p>
       </div>
       
+      <div class="email-card">
+        <h3 class="card-title">What happens next</h3>
+        <ul style="color: ${EMAIL_THEME.textLight}; line-height: 1.8; padding-left: 20px; margin-bottom: 0;">
+          <li><strong style="color: ${EMAIL_THEME.text};">Processing:</strong> we prepare your order with care.</li>
+          <li><strong style="color: ${EMAIL_THEME.text};">Shipped:</strong> you receive an email with your tracking details.</li>
+          <li><strong style="color: ${EMAIL_THEME.text};">Delivered:</strong> your order arrives at your address.</li>
+        </ul>
+      </div>
+      
       <p class="content-text">
         We've received your order and are preparing it for shipment. You'll receive another email 
-        with tracking information once your order ships. Thank you for choosing Yokebud craft!
+        with tracking information once your order ships. You can follow every status update from your
+        account. Thank you for choosing Yokebud craft!
       </p>
     </div>
   `;
@@ -2598,10 +2608,10 @@ const renderOrderConfirmationEmail = (orderId, customerInfo, items, totals) => {
     title: 'Order Confirmation',
     subtitle: `Order #${orderId}`,
     contentHtml,
-    primaryCtaText: 'Download Invoice',
-    primaryCtaUrl: downloadUrl,
-    secondaryCtaText: 'View Orders',
-    secondaryCtaUrl: viewOrdersUrl,
+    primaryCtaText: 'View My Orders',
+    primaryCtaUrl: viewOrdersUrl,
+    secondaryCtaText: 'Download Invoice',
+    secondaryCtaUrl: downloadUrl,
     footerNote: 'Estimated delivery: 7-14 business days. For any questions, reply to this email.'
   });
 };
@@ -3250,7 +3260,7 @@ const renderOTPEmail = (email, otp, type = 'registration') => {
 
 // 7. ORDER STATUS UPDATE EMAIL
 const renderOrderStatusUpdateEmail = (orderId, status, customerInfo, trackingNumber = null, estimatedDeliveryDate = null) => {
-  const viewOrdersUrl = `${PUBLIC_SITE_URL}/UserProfile`;
+  const viewOrdersUrl = `${PUBLIC_SITE_URL}/UserProfile/orders`;
 
   const statusConfig = {
     'processing': { color: EMAIL_THEME.primary, icon: '🔄', title: 'Order Processing' },
@@ -3348,7 +3358,7 @@ const renderOrderStatusUpdateEmail = (orderId, status, customerInfo, trackingNum
 
 // Render estimated delivery date update email
 const renderEstimatedDeliveryUpdateEmail = (orderId, customerInfo, estimatedDeliveryDate) => {
-  const viewOrdersUrl = `${PUBLIC_SITE_URL}/UserProfile`;
+  const viewOrdersUrl = `${PUBLIC_SITE_URL}/UserProfile/orders`;
 
   const contentHtml = `
     <div class="content-section">
@@ -3647,6 +3657,48 @@ const renderCustomLaserOrderAdminEmail = (order) => {
     primaryCtaText: 'Review in Admin Panel',
     primaryCtaUrl: `${ADMIN_PANEL_URL}/orders`,
     footerNote: 'Automated notification for Yokebud craft admins.'
+  });
+};
+
+// Customer confirmation for a newly submitted custom laser order
+const renderCustomLaserOrderConfirmationEmail = (order) => {
+  const firstName = order.first_name || 'there';
+
+  const contentHtml = `
+    <div class="content-section">
+      <div style="text-align: center; margin-bottom: 30px;">
+        <h2 class="content-title">Custom Order Received</h2>
+        <p class="content-text">
+          Hi ${escapeHtml(firstName)}, thank you! We have successfully received your custom laser
+          order request and our team will begin reviewing it shortly.
+        </p>
+      </div>
+
+      ${buildCustomOrderDetailsCard(order)}
+
+      <div class="email-card">
+        <h3 class="card-title">What happens next</h3>
+        <ul style="color: ${EMAIL_THEME.textLight}; line-height: 1.8; padding-left: 20px; margin-bottom: 0;">
+          <li><strong style="color: ${EMAIL_THEME.text};">Review:</strong> our team reviews your project details.</li>
+          <li><strong style="color: ${EMAIL_THEME.text};">Quotation:</strong> we set a price and notify you by email.</li>
+          <li><strong style="color: ${EMAIL_THEME.text};">Checkout:</strong> once approved, checkout is unlocked for you.</li>
+          <li><strong style="color: ${EMAIL_THEME.text};">Production &amp; delivery:</strong> we craft and ship your order and keep you updated.</li>
+        </ul>
+      </div>
+
+      <p class="content-text">
+        You can track the status of this order at any time from your account.
+      </p>
+    </div>
+  `;
+
+  return renderThemedEmail({
+    title: 'Custom Order Received',
+    subtitle: `Custom Laser Order #${order.id}`,
+    contentHtml,
+    primaryCtaText: 'View My Orders',
+    primaryCtaUrl: `${PUBLIC_SITE_URL}/UserProfile/orders?subtab=custom`,
+    footerNote: 'You are receiving this email because you submitted a custom order at Yokebud craft.'
   });
 };
 
@@ -4137,6 +4189,31 @@ const sendCustomLaserOrderAdminEmail = async (order) => {
     return true;
   } catch (error) {
     console.error('❌ Custom laser order admin email error:', error?.message || error);
+    return false;
+  }
+};
+
+// Send custom laser order confirmation email to the customer (order received)
+const sendCustomLaserOrderConfirmationEmail = async (order) => {
+  if (!order || !order.email) {
+    console.warn(`⚠️ Custom laser order #${order?.id ?? 'unknown'} confirmation skipped: customer email missing`);
+    return false;
+  }
+  const html = renderCustomLaserOrderConfirmationEmail(order);
+  const mailOptions = {
+    from: process.env.EMAIL_FROM || 'Yokebud craft <yokebud@gmail.com>',
+    to: order.email,
+    subject: `✅ Custom Order Received #${order.id} - Yokebud craft`,
+    html,
+    priority: 'high'
+  };
+
+  try {
+    await sendMail(mailOptions);
+    console.log(`📧 Custom laser order #${order.id} confirmation sent to ${order.email}`);
+    return true;
+  } catch (error) {
+    console.error('❌ Custom laser order confirmation email error:', error?.message || error);
     return false;
   }
 };
@@ -8631,6 +8708,13 @@ async function finalizePaidStripeSession(session) {
     await connection.query('DELETE FROM stripe_pending_checkouts WHERE order_id = ?', [orderId]);
     await connection.commit();
 
+    // Realtime: alert connected admin panels that a new order has arrived
+    io.emit('order_created', {
+      orderId,
+      status: 'paid',
+      timestamp: new Date().toISOString()
+    });
+
     // Send order emails exactly once per finalized paid order:
     //  - customer order confirmation
     //  - admin new-order notification
@@ -11518,9 +11602,10 @@ app.post('/api/custom-laser-orders', async (req, res) => {
     conn = null;
     res.json({ success: true, message: 'Custom laser order submitted successfully', orderId });
 
-    // Notify admin and push a realtime update to connected clients
+    // Notify admin + customer and push a realtime update to connected clients
     if (orderData) {
       sendCustomLaserOrderAdminEmail(orderData).catch(err => console.error('Custom order admin email error:', err?.message || err));
+      sendCustomLaserOrderConfirmationEmail(orderData).catch(err => console.error('Custom order confirmation email error:', err?.message || err));
     }
     io.emit('custom_laser_order_created', {
       orderId,
@@ -12015,4 +12100,3 @@ server.listen(PORT, async () => {
     keepAlive();
   }
 });
-
