@@ -583,6 +583,26 @@ async function ensureCustomLaserOrdersSchema() {
 
 ensureCustomLaserOrdersSchema();
 
+async function ensureInquiryConversationsSchema() {
+  let connection;
+  try {
+    connection = await pool.getConnection();
+    const [cols] = await connection.query('SHOW COLUMNS FROM inquiry_conversations');
+    const productIdCol = cols.find((c) => c.Field === 'product_id');
+    // Custom laser orders have no product, so product_id must accept NULL.
+    if (productIdCol && productIdCol.Null === 'NO') {
+      await connection.query(`ALTER TABLE inquiry_conversations MODIFY COLUMN product_id ${productIdCol.Type} NULL`);
+      console.log('Made inquiry_conversations.product_id nullable for custom orders.');
+    }
+  } catch (err) {
+    console.warn('Inquiry conversations schema setup error:', err.message);
+  } finally {
+    if (connection) connection.release();
+  }
+}
+
+ensureInquiryConversationsSchema();
+
 async function ensureAdminOtpSchema() {
   let connection;
   try {
