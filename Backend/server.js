@@ -12254,6 +12254,12 @@ io.on('connection', (socket) => {
     console.log(`User ${userId} joined personal notification room`);
   });
 
+  // Admin joins a shared room so every open admin tab receives incoming customer messages live
+  socket.on('admin_join', () => {
+    socket.join('admin_room');
+    console.log(`Admin ${socket.id} joined admin room`);
+  });
+
   // Handle new message with PERSISTENT UNREAD COUNT
   socket.on('send_message', async (data) => {
     try {
@@ -12301,13 +12307,17 @@ io.on('connection', (socket) => {
       // Add to messages array
       currentMessages.push(newMessage);
 
-      // Calculate new unread count - CRITICAL: Only increment for admin messages
+      // Unread counts: user messages bump the admin counter, admin messages bump the user counter
       let newUnreadCount = inquiry.unread_count || 0;
+      let newAdminUnreadCount = inquiry.admin_unread_count || 0;
       if (senderType === 'admin') {
-        newUnreadCount += 1; // Increment unread count for new admin messages
+        newUnreadCount += 1;
+      } else {
+        newAdminUnreadCount += 1;
       }
+      const hasNewMessage = newUnreadCount > 0 || newAdminUnreadCount > 0;
 
-      console.log(`Unread count update - Before: ${inquiry.unread_count}, After: ${newUnreadCount}, Sender: ${senderType}`);
+      console.log(`Unread count update - Sender: ${senderType}, user: ${newUnreadCount}, admin: ${newAdminUnreadCount}`);
 
       // Update inquiry in database with new unread count
       await connection.query(
@@ -12316,13 +12326,15 @@ io.on('connection', (socket) => {
           last_activity = NOW(),
           updated_at = NOW(),
           unread_count = ?,
+          admin_unread_count = ?,
+          has_new_message = ?,
           status = CASE 
             WHEN status = 'new' AND ? = 'admin' THEN 'processing'
             WHEN status = 'new' AND ? = 'user' THEN 'pending'
             ELSE status
           END
          WHERE id = ?`,
-        [JSON.stringify(currentMessages), newUnreadCount, senderType, senderType, inquiryId]
+        [JSON.stringify(currentMessages), newUnreadCount, newAdminUnreadCount, hasNewMessage, senderType, senderType, inquiryId]
       );
 
       connection.release();
@@ -12343,13 +12355,19 @@ io.on('connection', (socket) => {
 
       // REAL-TIME NOTIFICATION: Notify user about new admin message
       if (senderType === 'admin') {
+        let productName = 'Product Inquiry';
+        try {
+          const pd = typeof inquiry.product_data === 'string' ? JSON.parse(inquiry.product_data) : inquiry.product_data;
+          productName = pd?.product_name || productName;
+        } catch (e) { }
+
         // Emit to user's personal room
         io.to(`user_${inquiry.user_id}`).emit('new_admin_message', {
           type: 'new_message',
           inquiryId: inquiryId,
           message: message,
           inquiryNumber: inquiry.inquiry_number,
-          productName: JSON.parse(inquiry.product_data).product_name,
+          productName,
           unreadCount: newUnreadCount,
           timestamp: new Date().toISOString()
         });
@@ -12362,6 +12380,16 @@ io.on('connection', (socket) => {
 
         console.log(`Notification sent to user ${inquiry.user_id} for new admin message, unread count: ${newUnreadCount}`);
         try { await sendInquiryNotification(inquiry, message, 'admin'); } catch (e) { console.error('Inquiry email error:', e); }
+      }
+
+      // REAL-TIME NOTIFICATION: customer message → push to the admin inbox room and email the admin
+      if (senderType === 'user') {
+        io.to('admin_room').emit('new_message', {
+          ...newMessage,
+          inquiryId: inquiryId,
+          temporaryId: temporaryId
+        });
+        try { await sendInquiryNotification(inquiry, message, 'user'); } catch (e) { console.error('Inquiry email error:', e); }
       }
 
       console.log('Message saved and broadcasted:', newMessage.id);
@@ -12377,9 +12405,11 @@ io.on('connection', (socket) => {
 
   // Handle message read status with PERSISTENT unread count update
   socket.on('mark_messages_read', async (data) => {
+    let connection;
     try {
       const { inquiryId, messageIds, userId } = data;
-      const connection = await pool.getConnection();
+      const ids = Array.isArray(messageIds) ? messageIds : [];
+      connection = await pool.getConnection();
 
       // Get current inquiry
       const [inquiries] = await connection.query(
@@ -12393,7 +12423,7 @@ io.on('connection', (socket) => {
 
         // Mark messages as read and update status
         const updatedMessages = currentMessages.map(msg => {
-          if (messageIds.includes(msg.id) || (messageIds.length === 0 && msg.sender_type === 'admin')) {
+          if (ids.includes(msg.id) || (ids.length === 0 && msg.sender_type === 'admin')) {
             return { ...msg, is_read: true, status: 'read' };
           }
           return msg;
@@ -12412,37 +12442,37 @@ io.on('connection', (socket) => {
           [JSON.stringify(updatedMessages), newUnreadCount, inquiryId]
         );
 
-        connection.release();
-
         // Notify all clients in the room
         io.to(inquiryId).emit('messages_read', {
           inquiryId: inquiryId,
-          messageIds: messageIds.length === 0 ?
+          messageIds: ids.length === 0 ?
             currentMessages.filter(msg => msg.sender_type === 'admin').map(msg => msg.id) :
-            messageIds,
+            ids,
           newUnreadCount: newUnreadCount
         });
 
         // Update navbar notification for user with PERSISTENT count
-        if (userId) {
-          // Get total unread count for user from database
+        const targetUserId = userId || inquiry.user_id;
+        if (targetUserId) {
           const [userInquiries] = await connection.query(
             'SELECT SUM(unread_count) as total_unread FROM inquiry_conversations WHERE user_id = ?',
-            [userId]
+            [targetUserId]
           );
 
           const totalUnread = userInquiries[0].total_unread || 0;
 
-          io.to(`user_${userId}`).emit('unread_count_update', {
-            userId: userId,
+          io.to(`user_${targetUserId}`).emit('unread_count_update', {
+            userId: targetUserId,
             totalUnread: totalUnread
           });
 
-          console.log(`Total unread count for user ${userId}: ${totalUnread}`);
+          console.log(`Total unread count for user ${targetUserId}: ${totalUnread}`);
         }
       }
     } catch (error) {
       console.error('Error marking messages as read:', error);
+    } finally {
+      if (connection) connection.release();
     }
   });
 
