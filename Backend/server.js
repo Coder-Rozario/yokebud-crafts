@@ -13259,7 +13259,16 @@ app.post('/api/inquiries/:inquiryId/upload', async (req, res) => {
               }
             }
           );
-          uploadStream.end(file.data);
+
+          // express-fileupload is configured with useTempFiles, so the payload is on disk
+          // (file.tempFilePath) rather than in memory (file.data).
+          if (file.tempFilePath && fs.existsSync(file.tempFilePath)) {
+            const readStream = fs.createReadStream(file.tempFilePath);
+            readStream.on('error', reject);
+            readStream.pipe(uploadStream);
+          } else {
+            uploadStream.end(file.data);
+          }
         });
 
         uploadResults.push({
@@ -13272,10 +13281,21 @@ app.post('/api/inquiries/:inquiryId/upload', async (req, res) => {
       } catch (uploadError) {
         console.error('File upload failed:', uploadError);
         continue;
+      } finally {
+        if (file.tempFilePath && fs.existsSync(file.tempFilePath)) {
+          try { fs.unlinkSync(file.tempFilePath); } catch (_) { /* ignore */ }
+        }
       }
     }
 
     connection.release();
+
+    if (uploadResults.length === 0) {
+      return res.status(500).json({
+        success: false,
+        message: 'Failed to upload files'
+      });
+    }
 
     res.json({
       success: true,
