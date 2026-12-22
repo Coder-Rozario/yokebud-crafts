@@ -465,7 +465,7 @@ async function ensureProductVariantsSchema() {
 
 ensureProductVariantsSchema();
 
-async function ensurpZEAWYtiB6bJ16NuLbGCc6CZ6jJdKfb63() {
+async function ensureProductVariationsSchema() {
   let connection;
   try {
     connection = await pool.getConnection();
@@ -495,10 +495,10 @@ async function ensurpZEAWYtiB6bJ16NuLbGCc6CZ6jJdKfb63() {
   }
 }
 
-ensurpZEAWYtiB6bJ16NuLbGCc6CZ6jJdKfb63();
+ensureProductVariationsSchema();
 
 // ===== এই ফাংশনটি যোগ করুন =====
-async function ensurpZEAWYtiB6bJ16NuLbGCc6CZ6jJdKfb63() {
+async function ensureQuantityDiscountRangesSchema() {
   let connection;
   try {
     connection = await pool.getConnection();
@@ -524,7 +524,7 @@ async function ensurpZEAWYtiB6bJ16NuLbGCc6CZ6jJdKfb63() {
   }
 }
 
-ensurpZEAWYtiB6bJ16NuLbGCc6CZ6jJdKfb63();
+ensureQuantityDiscountRangesSchema();
 
 async function ensureCustomLaserOrdersSchema() {
   let connection;
@@ -651,7 +651,7 @@ async function ensureAdminOtpSchema() {
 
 ensureAdminOtpSchema();
 
-async function ensurpZEAWYtiB6bJ16NuLbGCc6CZ6jJdKfb63() {
+async function ensureCategoriesExtendedSchema() {
   let connection;
   try {
     connection = await pool.getConnection();
@@ -692,7 +692,7 @@ async function ensurpZEAWYtiB6bJ16NuLbGCc6CZ6jJdKfb63() {
   }
 }
 
-ensurpZEAWYtiB6bJ16NuLbGCc6CZ6jJdKfb63();
+ensureCategoriesExtendedSchema();
 
 async function ensureSeoSchema() {
   let connection;
@@ -969,7 +969,7 @@ async function ensureProductPreorderSchema() {
 
 ensureProductPreorderSchema();
 
-async function ensurpZEAWYtiB6bJ16NuLbGCc6CZ6jJdKfb63() {
+async function ensureProductStockStatusSchema() {
   let connection;
   try {
     connection = await pool.getConnection();
@@ -994,7 +994,7 @@ async function ensurpZEAWYtiB6bJ16NuLbGCc6CZ6jJdKfb63() {
   }
 }
 
-ensurpZEAWYtiB6bJ16NuLbGCc6CZ6jJdKfb63();
+ensureProductStockStatusSchema();
 
 async function ensureEngravingTypeSchema() {
   let connection;
@@ -8287,7 +8287,7 @@ const parseOrderRow = (o) => {
   return parsed;
 };
 
-async function ensurpZEAWYtiB6bJ16NuLbGCc6CZ6jJdKfb63(connection) {
+async function ensurePendingStripeCheckoutsSchema(connection) {
   await connection.query(`
     CREATE TABLE IF NOT EXISTS stripe_pending_checkouts (
       order_id VARCHAR(100) NOT NULL PRIMARY KEY,
@@ -8422,7 +8422,7 @@ async function loadValidPromoRecord(code, { userId = null, productIds = [] } = {
 
 // Distribute the discount across product lines (proportional, last line absorbs
 // the rounding remainder) so Stripe Tax is calculated on the discounted base.
-function distrpZEAWYtiB6bJ16NuLbGCc6CZ6jJdKfb63(lines, discount) {
+function distributeDiscountAcrossLines(lines, discount) {
   const totals = lines.map((line) => line.lineTotal);
   const sum = totals.reduce((acc, value) => acc + value, 0);
   if (!(discount > 0) || sum <= 0) return totals;
@@ -8521,7 +8521,7 @@ async function calculateStripeTaxForBreakdown(breakdown, currency, address) {
   if (!stripe) return { available: false, reason: 'stripe_unavailable' };
   if (!isStripeTaxEnabled()) return { available: false, reason: 'tax_disabled' };
 
-  const discountedLineTotals = distrpZEAWYtiB6bJ16NuLbGCc6CZ6jJdKfb63(breakdown.lines, breakdown.discount);
+  const discountedLineTotals = distributeDiscountAcrossLines(breakdown.lines, breakdown.discount);
   const lineItems = breakdown.lines
     .map((line, idx) => ({
       amount: toCents(discountedLineTotals[idx]),
@@ -8642,7 +8642,7 @@ async function finalizePaidStripeSession(session) {
 
   const connection = await pool.getConnection();
   try {
-    await ensurpZEAWYtiB6bJ16NuLbGCc6CZ6jJdKfb63(connection);
+    await ensurePendingStripeCheckoutsSchema(connection);
     await connection.beginTransaction();
 
     const [pendingRows] = await connection.query(
@@ -8811,7 +8811,7 @@ app.post('/api/stripe/webhook', async (req, res) => {
     } else if (event.type === 'checkout.session.expired') {
       const connection = await pool.getConnection();
       try {
-        await ensurpZEAWYtiB6bJ16NuLbGCc6CZ6jJdKfb63(connection);
+        await ensurePendingStripeCheckoutsSchema(connection);
         await connection.query('DELETE FROM stripe_pending_checkouts WHERE session_id = ?', [event.data.object.id]);
       } finally {
         connection.release();
@@ -9288,7 +9288,7 @@ app.post('/api/create-checkout-session', async (req, res) => {
     const session = await stripe.checkout.sessions.create(sessionParams);
 
     conn = await pool.getConnection();
-    await ensurpZEAWYtiB6bJ16NuLbGCc6CZ6jJdKfb63(conn);
+    await ensurePendingStripeCheckoutsSchema(conn);
     const name = [customer?.firstName, customer?.lastName].filter(Boolean).join(' ') || customer?.name || null;
     const shippingAddress = customer ? {
       name,
@@ -11863,7 +11863,40 @@ const ensureInquiryForCustomOrder = async (orderId, res) => {
     }
     const order = orders[0];
 
+    // Product name and images the customer provided when placing the custom order
+    let orderImages = [];
+    try {
+      const parsedImages = JSON.parse(order.image_url || '[]');
+      orderImages = (Array.isArray(parsedImages) ? parsedImages : [parsedImages]).filter(Boolean);
+    } catch (e) {
+      if (order.image_url) orderImages = [order.image_url];
+    }
+    if (order.image_urls) {
+      try {
+        const extraImages = JSON.parse(order.image_urls);
+        if (Array.isArray(extraImages)) orderImages = orderImages.concat(extraImages.filter(Boolean));
+      } catch (e) { /* ignore malformed extra images */ }
+    }
+
+    const productData = {
+      id: 0,
+      product_name: `Custom Order: ${order.title}`,
+      isCustomOrder: true,
+      customOrderId: order.id,
+      description: order.description,
+      width: order.width,
+      height: order.height,
+      depth: order.depth,
+      material: order.material,
+      category: order.category,
+      price: order.price || 0,
+      product_photos: orderImages,
+      image: orderImages[0] || null
+    };
+
     if (order.inquiry_id) {
+      // Keep the stored product data in sync so the customer's details panel shows the order image/name
+      await conn.query('UPDATE inquiry_conversations SET product_data = ? WHERE id = ?', [JSON.stringify(productData), order.inquiry_id]);
       conn.release();
       return res.json({ success: true, inquiryId: order.inquiry_id });
     }
@@ -11892,20 +11925,6 @@ const ensureInquiryForCustomOrder = async (orderId, res) => {
       is_read: true,
       status: 'sent'
     }];
-
-    const productData = {
-      id: 0,
-      product_name: `Custom Order: ${order.title}`,
-      isCustomOrder: true,
-      customOrderId: order.id,
-      description: order.description,
-      width: order.width,
-      height: order.height,
-      depth: order.depth,
-      material: order.material,
-      category: order.category,
-      price: order.price || 0
-    };
 
     await conn.query(
       `INSERT INTO inquiry_conversations (
@@ -12755,7 +12774,7 @@ app.post('/api/inquiries', async (req, res) => {
       success: true,
       inquiry: {
         ...inquiry,
-        product_data: JSON.parse(inquiry.product_data),
+        product_data: inquiry.product_data ? JSON.parse(inquiry.product_data) : {},
         messages: messages,
         price_data: inquiry.price_data ? JSON.parse(inquiry.price_data) : null
       },
@@ -12866,7 +12885,7 @@ app.get('/api/inquiries', async (req, res) => {
       const messages = JSON.parse(inquiry.messages || '[]');
       return {
         ...inquiry,
-        product_data: JSON.parse(inquiry.product_data),
+        product_data: inquiry.product_data ? JSON.parse(inquiry.product_data) : {},
         messages: messages,
         price_data: inquiry.price_data ? JSON.parse(inquiry.price_data) : null
       };
