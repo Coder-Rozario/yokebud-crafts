@@ -8,6 +8,7 @@ const axios = require('axios');
 const cors = require('cors');
 const cookieParser = require('cookie-parser');
 const fileUpload = require('express-fileupload');
+const rateLimit = require('express-rate-limit');
 const { v4: uuidv4 } = require('uuid');
 const cloudinary = require('cloudinary').v2;
 const fs = require('fs');
@@ -19,14 +20,43 @@ const crypto = require('crypto');
 const path = require('path');
 
 const app = express();
+// Render (and most PaaS) terminate TLS at a reverse proxy; trust exactly one hop so
+// req.ip / req.protocol / secure cookies resolve correctly in production.
+app.set('trust proxy', 1);
+
+// Browser origins allowed to make credentialed requests. Override with CORS_ALLOWED_ORIGINS (comma separated).
+const ALLOWED_ORIGINS = (
+  process.env.CORS_ALLOWED_ORIGINS
+    ? process.env.CORS_ALLOWED_ORIGINS.split(',')
+    : [
+        'https://www.yokebud.fi',
+        'https://yokebud.fi',
+        'https://api.yokebud.fi',
+        'http://localhost:5173',
+        'http://localhost:3000',
+        'https://api.yokebud.fi',
+      ]
+)
+  .map((origin) => origin.trim())
+  .filter(Boolean);
+const isOriginAllowed = (origin) => !origin || ALLOWED_ORIGINS.includes(origin);
+
 // Serve static files (e.g. sitemap.xsl) from Backend/public
 app.use(express.static(path.join(__dirname, 'public')));
 const server = http.createServer(app);
 const io = socketIo(server, {
   cors: {
-    origin: "*",
+    origin: ALLOWED_ORIGINS,
     methods: ["GET", "POST"]
   }
+});
+
+// Last-resort safety net: log unexpected errors instead of letting the process die silently.
+process.on('unhandledRejection', (reason) => {
+  console.error('[unhandledRejection]', reason);
+});
+process.on('uncaughtException', (error) => {
+  console.error('[uncaughtException]', error);
 });
 
 // Application build/version metadata (used by frontend to detect updates)
@@ -77,7 +107,10 @@ app.use((req, res, next) => {
 
 // Middleware
 app.use(compression());
-app.use(cors({ origin: true, credentials: true }));
+app.use(cors({
+  origin: (origin, callback) => callback(null, isOriginAllowed(origin)),
+  credentials: true,
+}));
 
 // Cache static assets
 app.use('/uploads', express.static('uploads', {
@@ -109,6 +142,7 @@ app.get('/version.json', (req, res) => {
   }));
 });
 
+app.use('/api/stripe/webhook', express.raw({ type: 'application/json' }));
 app.use(bodyParser.json({ limit: '500mb' }));
 app.use(bodyParser.urlencoded({ extended: true, limit: '500mb' }));
 app.use(cookieParser());
@@ -117,6 +151,20 @@ app.use(fileUpload({
   abortOnLimit: true,
   useTempFiles: true
 }));
+
+// Rate limiters for abuse-prone endpoints (OTP delivery, public forms, promo validation).
+const createLimiter = (max) =>
+  rateLimit({
+    windowMs: 15 * 60 * 1000,
+    max,
+    standardHeaders: true,
+    legacyHeaders: false,
+    message: { error: 'Too many requests, please try again later.' },
+  });
+const otpSendLimiter = createLimiter(8);
+const otpVerifyLimiter = createLimiter(30);
+const formLimiter = createLimiter(20);
+
 const toSlug = (str) => {
   try {
     return String(str || '')
@@ -242,34 +290,34 @@ function getFreeShippingStatus(items = [], merchandiseTotal = null) {
 app.use(async (req, res, next) => {
   // Only handle GET requests for HTML pages
   if (req.method !== 'GET') return next();
-
+  
   // Skip API, static files, and sitemap XMLs
   if (req.path.startsWith('/api') ||
-    req.path.startsWith('/share') ||
-    req.path.includes('.') ||
-    req.path.endsWith('sitemap.xml') ||
-    req.path.endsWith('.xsl') ||
-    req.path === '/robots.txt' ||
-    req.path === '/health' ||
-    req.path === '/version.json') {
+      req.path.startsWith('/share') ||
+      req.path.includes('.') ||
+      req.path.endsWith('sitemap.xml') ||
+      req.path.endsWith('.xsl') ||
+      req.path === '/robots.txt' ||
+      req.path === '/health' ||
+      req.path === '/version.json') {
     return next();
   }
 
   // Check if this is a product page
   const productId = productSocialSeo.extractProductIdFromRequestPath(req.path);
-
+  
   // Debug log
   console.log(`[SSR Middleware] Path: ${req.path}, Extracted Product ID: ${productId}`);
   console.log(`[SSR Middleware] User-Agent: ${req.headers['user-agent']}`);
-
+  
   if (!productId) return next();
 
   try {
     // For social media crawlers, serve the social HTML directly without redirecting
     const userAgent = (req.headers['user-agent'] || '').toLowerCase();
-    const isSocialCrawler =
+    const isSocialCrawler = 
       // Facebook
-      userAgent.includes('facebookexternalhit') ||
+      userAgent.includes('facebookexternalhit') || 
       userAgent.includes('facebot') ||
       userAgent.includes('facebookbot') ||
       // Twitter/X
@@ -313,7 +361,7 @@ app.use(async (req, res, next) => {
     if (isSocialCrawler) {
       const CLIENT_BUILD_PATH = path.join(__dirname, '../client/dist');
       const indexPath = path.join(CLIENT_BUILD_PATH, 'index.html');
-
+      
       let html;
       if (fs.existsSync(indexPath)) {
         console.log(`[SSR Middleware] Using dist index.html at ${indexPath}`);
@@ -322,7 +370,7 @@ app.use(async (req, res, next) => {
         console.log(`[SSR Middleware] Using source index.html`);
         html = fs.readFileSync(path.join(__dirname, '../client/index.html'), 'utf8');
       }
-
+      
       const socialHtml = await productSocialSeo.buildProductSocialHtml(pool, req.path, html);
       if (socialHtml) {
         console.log(`[SSR Middleware] Sending social HTML for product ${productId}`);
@@ -341,8 +389,32 @@ app.use(async (req, res, next) => {
 const ADMIN_ID = parseInt(process.env.ADMIN_ID || '1', 10);
 const adminFailedAttempts = new Map();
 
+const hasAdminSession = (req) => {
+  // Check cookie-based auth first
+  if (req.cookies && req.cookies.adminAuth === 'authenticated') {
+    return true;
+  }
+  
+  // Check JWT token in Authorization header
+  const authHeader = req.headers.authorization || req.headers.Authorization;
+  if (authHeader && authHeader.startsWith('Bearer ')) {
+    const token = authHeader.slice(7);
+    try {
+      const decoded = jwt.verify(token, JWT_SECRET);
+      // Verify it's an admin token
+      if (decoded.type === 'admin') {
+        return true;
+      }
+    } catch (err) {
+      // Token verification failed, continue to check other auth methods
+    }
+  }
+  
+  return false;
+};
+
 const requireAdminAuth = (req, res, next) => {
-  const isAdmin = req.cookies && req.cookies.adminAuth === 'authenticated';
+  const isAdmin = hasAdminSession(req);
   if (!isAdmin) {
     return res.status(401).json({ success: false, message: 'Unauthorized: admin access required' });
   }
@@ -359,7 +431,8 @@ const dbConfig = {
   queueLimit: 0,
   connectTimeout: 60000,
   enableKeepAlive: true,
-  keepAliveInitialDelay: 10000
+  keepAliveInitialDelay: 10000,
+  jsonStrings: true
 };
 
 // Create a connection pool
@@ -391,6 +464,38 @@ async function ensureProductVariantsSchema() {
 }
 
 ensureProductVariantsSchema();
+
+async function ensureProductVariationsSchema() {
+  let connection;
+  try {
+    connection = await pool.getConnection();
+    await connection.query(
+      `CREATE TABLE IF NOT EXISTS product_variations (
+        id INT NOT NULL AUTO_INCREMENT,
+        product_id INT NOT NULL,
+        variation_name VARCHAR(100) NOT NULL,
+        option_name VARCHAR(255) NOT NULL,
+        price DECIMAL(10,2) NULL,
+        image_url TEXT NULL,
+        is_visible TINYINT(1) NOT NULL DEFAULT 1,
+        sort_order INT NOT NULL DEFAULT 0,
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+        PRIMARY KEY (id),
+        UNIQUE KEY uniq_product_variation (product_id, variation_name, option_name),
+        KEY idx_product_id (product_id),
+        KEY idx_variation_name (product_id, variation_name)
+      )`
+    );
+    console.log('✅ Product variations table checked/created');
+  } catch (e) {
+    console.warn('Product variations schema setup error:', e.message || e);
+  } finally {
+    if (connection) connection.release();
+  }
+}
+
+ensureProductVariationsSchema();
 
 // ===== এই ফাংশনটি যোগ করুন =====
 async function ensureQuantityDiscountRangesSchema() {
@@ -438,6 +543,7 @@ async function ensureCustomLaserOrdersSchema() {
         material VARCHAR(100) NULL,
         status VARCHAR(50) DEFAULT 'pending',
         notes TEXT NULL,
+        checkout_active TINYINT(1) NOT NULL DEFAULT 0,
         created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
         updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
         PRIMARY KEY (id),
@@ -463,6 +569,11 @@ async function ensureCustomLaserOrdersSchema() {
       await connection.query("ALTER TABLE custom_laser_orders ADD COLUMN category VARCHAR(100) NULL");
       console.log('Added category column to custom_laser_orders table.');
     }
+
+    if (!colNames.has('checkout_active')) {
+      await connection.query("ALTER TABLE custom_laser_orders ADD COLUMN checkout_active TINYINT(1) NOT NULL DEFAULT 0");
+      console.log('Added checkout_active column to custom_laser_orders table.');
+    }
   } catch (err) {
     console.error('Custom laser orders schema setup error:', err.message);
   } finally {
@@ -471,6 +582,26 @@ async function ensureCustomLaserOrdersSchema() {
 }
 
 ensureCustomLaserOrdersSchema();
+
+async function ensureInquiryConversationsSchema() {
+  let connection;
+  try {
+    connection = await pool.getConnection();
+    const [cols] = await connection.query('SHOW COLUMNS FROM inquiry_conversations');
+    const productIdCol = cols.find((c) => c.Field === 'product_id');
+    // Custom laser orders have no product, so product_id must accept NULL.
+    if (productIdCol && productIdCol.Null === 'NO') {
+      await connection.query(`ALTER TABLE inquiry_conversations MODIFY COLUMN product_id ${productIdCol.Type} NULL`);
+      console.log('Made inquiry_conversations.product_id nullable for custom orders.');
+    }
+  } catch (err) {
+    console.warn('Inquiry conversations schema setup error:', err.message);
+  } finally {
+    if (connection) connection.release();
+  }
+}
+
+ensureInquiryConversationsSchema();
 
 async function ensureAdminOtpSchema() {
   let connection;
@@ -640,16 +771,16 @@ async function ensureSeoSchema() {
       await connection.query('ALTER TABLE categories ADD COLUMN canonical_url TEXT NULL');
     }
     if (!categoryColNames.has('hreflang_tags')) {
-      try { await connection.query('ALTER TABLE categories ADD COLUMN hreflang_tags JSON NULL'); } catch { }
+      try { await connection.query('ALTER TABLE categories ADD COLUMN hreflang_tags JSON NULL'); } catch {}
     }
     if (!categoryColNames.has('parent_category_id')) {
-      try { await connection.query('ALTER TABLE categories ADD COLUMN parent_category_id INT NULL DEFAULT NULL'); } catch { }
+      try { await connection.query('ALTER TABLE categories ADD COLUMN parent_category_id INT NULL DEFAULT NULL'); } catch {}
     }
     if (!categoryColNames.has('slug')) {
-      try { await connection.query('ALTER TABLE categories ADD COLUMN slug VARCHAR(255) NULL'); } catch { }
+      try { await connection.query('ALTER TABLE categories ADD COLUMN slug VARCHAR(255) NULL'); } catch {}
     }
     if (!categoryColNames.has('description')) {
-      try { await connection.query('ALTER TABLE categories ADD COLUMN description TEXT NULL'); } catch { }
+      try { await connection.query('ALTER TABLE categories ADD COLUMN description TEXT NULL'); } catch {}
     }
 
     // Add default home page SEO content if it doesn't exist
@@ -864,6 +995,40 @@ async function ensureProductStockStatusSchema() {
 }
 
 ensureProductStockStatusSchema();
+
+async function ensureEngravingTypeSchema() {
+  let connection;
+  try {
+    connection = await pool.getConnection();
+    const [cols] = await connection.query(
+      `SELECT COLUMN_NAME FROM INFORMATION_SCHEMA.COLUMNS 
+       WHERE TABLE_SCHEMA = ? AND TABLE_NAME = 'products'`,
+      [process.env.DB_NAME]
+    );
+
+    const columnNames = new Set((cols || []).map(c => c.COLUMN_NAME));
+
+    if (!columnNames.has('engraving_type')) {
+      await connection.query(
+        "ALTER TABLE products ADD COLUMN engraving_type VARCHAR(20) DEFAULT 'both'"
+      );
+      console.log('Added engraving_type column to products table');
+    }
+
+    if (!columnNames.has('allow_customer_size_adjustment')) {
+      await connection.query(
+        'ALTER TABLE products ADD COLUMN allow_customer_size_adjustment BOOLEAN DEFAULT FALSE'
+      );
+      console.log('Added allow_customer_size_adjustment column to products table');
+    }
+  } catch (e) {
+    console.warn('Engraving type schema check failed:', e.message || e);
+  } finally {
+    if (connection) connection.release();
+  }
+}
+
+ensureEngravingTypeSchema();
 
 async function ensureVideosSchema() {
   let connection;
@@ -1084,38 +1249,38 @@ const productSocialSeo = (() => {
   }
 
   // ========== NEW: Social sharing optimized image URL ==========
-  function getImageUrlForSharing(imgPath, width = 1200, height = 630) {
-    console.log(`[getImageUrlForSharing] imgPath: ${imgPath}`);
-    if (!imgPath) {
-      console.log(`[getImageUrlForSharing] No image path, returning default: ${DEFAULT_OG_IMAGE}`);
-      return DEFAULT_OG_IMAGE;
-    }
-    const s = String(imgPath);
-    console.log(`[getImageUrlForSharing] s: ${s}`);
-    if (s.startsWith('http://') || s.startsWith('https://')) {
-      // Cloudinary optimization for social sharing
-      if (s.includes('cloudinary.com')) {
-        const parts = s.split('/upload/');
-        if (parts.length === 2) {
-          const optimizedUrl = `${parts[0]}/upload/f_auto,q_auto:good,w_${width},h_${height},c_fill/${parts[1]}`;
-          console.log(`[getImageUrlForSharing] Optimized Cloudinary URL: ${optimizedUrl}`);
-          return optimizedUrl;
-        }
-      }
-      console.log(`[getImageUrlForSharing] Returning as-is: ${s}`);
-      return s;
-    }
-    const clean = s.startsWith('/') ? s : `/${s}`;
-    const result = `${PUBLIC_API_BASE}${clean}`;
-    console.log(`[getImageUrlForSharing] Returning local image: ${result}`);
-    return result;
+function getImageUrlForSharing(imgPath, width = 1200, height = 630) {
+  console.log(`[getImageUrlForSharing] imgPath: ${imgPath}`);
+  if (!imgPath) {
+    console.log(`[getImageUrlForSharing] No image path, returning default: ${DEFAULT_OG_IMAGE}`);
+    return DEFAULT_OG_IMAGE;
   }
+  const s = String(imgPath);
+  console.log(`[getImageUrlForSharing] s: ${s}`);
+  if (s.startsWith('http://') || s.startsWith('https://')) {
+    // Cloudinary optimization for social sharing
+    if (s.includes('cloudinary.com')) {
+      const parts = s.split('/upload/');
+      if (parts.length === 2) {
+        const optimizedUrl = `${parts[0]}/upload/f_auto,q_auto:good,w_${width},h_${height},c_fill/${parts[1]}`;
+        console.log(`[getImageUrlForSharing] Optimized Cloudinary URL: ${optimizedUrl}`);
+        return optimizedUrl;
+      }
+    }
+    console.log(`[getImageUrlForSharing] Returning as-is: ${s}`);
+    return s;
+  }
+  const clean = s.startsWith('/') ? s : `/${s}`;
+  const result = `${PUBLIC_API_BASE}${clean}`;
+  console.log(`[getImageUrlForSharing] Returning local image: ${result}`);
+  return result;
+}
 
   // ========== UPDATED: absoluteImageUrl uses the new function ==========
-  function absoluteImageUrl(imgPath, backendBase = PUBLIC_API_BASE) {
-    if (!imgPath) return DEFAULT_OG_IMAGE;
-    return getImageUrlForSharing(imgPath, 1200, 630);
-  }
+function absoluteImageUrl(imgPath, backendBase = PUBLIC_API_BASE) {
+  if (!imgPath) return DEFAULT_OG_IMAGE;
+  return getImageUrlForSharing(imgPath, 1200, 630);
+}
 
   function parseProductPhotos(product) {
     try {
@@ -1229,43 +1394,43 @@ const productSocialSeo = (() => {
     return result;
   }
 
-  // ========== UPDATED: buildProductSocialHtml with proper image ==========
-  async function buildProductSocialHtml(pool, reqPath, html) {
-    const productId = extractProductIdFromRequestPath(reqPath);
-    console.log(`[buildProductSocialHtml] Product ID: ${productId}`);
-    if (!productId) return null;
+// ========== UPDATED: buildProductSocialHtml with proper image ==========
+async function buildProductSocialHtml(pool, reqPath, html) {
+  const productId = extractProductIdFromRequestPath(reqPath);
+  console.log(`[buildProductSocialHtml] Product ID: ${productId}`);
+  if (!productId) return null;
 
-    let connection;
-    try {
-      connection = await pool.getConnection();
-      const [rows] = await connection.query('SELECT * FROM products WHERE id = ? LIMIT 1', [productId]);
-      console.log(`[buildProductSocialHtml] Product rows found: ${rows.length}`);
-      if (!rows.length) {
-        connection.release();
-        return null;
-      }
-
-      const product = rows[0];
-      const sitemapPath = await resolveProductSitemapPath(connection, productId);
+  let connection;
+  try {
+    connection = await pool.getConnection();
+    const [rows] = await connection.query('SELECT * FROM products WHERE id = ? LIMIT 1', [productId]);
+    console.log(`[buildProductSocialHtml] Product rows found: ${rows.length}`);
+    if (!rows.length) {
       connection.release();
-      connection = null;
-
-      const canonicalPath = buildCanonicalProductPath(product, sitemapPath, productId);
-      const canonicalUrl = `${PUBLIC_SITE_URL}${canonicalPath}`;
-      const photos = parseProductPhotos(product);
-      const imageUrl = photos[0] ? getImageUrlForSharing(photos[0], 1200, 630) : DEFAULT_OG_IMAGE;
-      console.log(`[buildProductSocialHtml] Image URL: ${imageUrl}`);
-      const meta = buildProductSocialMetaTags(product, { canonicalUrl, imageUrl });
-
-      const result = injectSocialMetaIntoHtml(html, meta);
-      console.log(`[buildProductSocialHtml] Generated social HTML successfully`);
-      return result;
-    } catch (err) {
-      if (connection) connection.release();
-      console.error(`[buildProductSocialHtml] Error: ${err}`);
-      throw err;
+      return null;
     }
+
+    const product = rows[0];
+    const sitemapPath = await resolveProductSitemapPath(connection, productId);
+    connection.release();
+    connection = null;
+
+    const canonicalPath = buildCanonicalProductPath(product, sitemapPath, productId);
+    const canonicalUrl = `${PUBLIC_SITE_URL}${canonicalPath}`;
+    const photos = parseProductPhotos(product);
+    const imageUrl = photos[0] ? getImageUrlForSharing(photos[0], 1200, 630) : DEFAULT_OG_IMAGE;
+    console.log(`[buildProductSocialHtml] Image URL: ${imageUrl}`);
+    const meta = buildProductSocialMetaTags(product, { canonicalUrl, imageUrl });
+
+    const result = injectSocialMetaIntoHtml(html, meta);
+    console.log(`[buildProductSocialHtml] Generated social HTML successfully`);
+    return result;
+  } catch (err) {
+    if (connection) connection.release();
+    console.error(`[buildProductSocialHtml] Error: ${err}`);
+    throw err;
   }
+}
 
   // ========== EXPORT all functions ==========
   return {
@@ -1278,7 +1443,7 @@ const productSocialSeo = (() => {
     extractProductIdFromRequestPath,
     getProductIdFromSitemapPath,
     absoluteImageUrl,
-    getImageUrlForSharing,   // <-- NEW: export this
+   getImageUrlForSharing,   // <-- NEW: export this
     parseProductPhotos,
     resolveProductSitemapPath,
     buildCanonicalProductPath,
@@ -1630,7 +1795,7 @@ async function regenerateSitemap() {
     try {
       // Fire-and-forget (non-blocking) so regeneration latency stays low
       setImmediate(() => {
-        pingSitemapToSearchEngines(`${PUBLIC_SITE_URL}/sitemap.xml`).catch(() => { });
+        pingSitemapToSearchEngines(`${PUBLIC_SITE_URL}/sitemap.xml`).catch(() => {});
       });
     } catch (_pingErr) {
       // ignore ping errors; regeneration itself succeeded
@@ -1672,6 +1837,8 @@ const isSmtpConfigured = () => {
 };
 
 let smtpTransport = null;
+// Last provider that successfully delivered a mail; tried first on the next send.
+let preferredEmailProvider = null;
 const getSmtpTransport = () => {
   if (smtpTransport) return smtpTransport;
   const port = process.env.SMTP_PORT ? parseInt(process.env.SMTP_PORT, 10) : 587;
@@ -1683,7 +1850,12 @@ const getSmtpTransport = () => {
     auth: {
       user: process.env.SMTP_USER,
       pass: process.env.SMTP_PASS
-    }
+    },
+    // Bound the attempt so a broken/unreachable relay fails fast instead of
+    // stalling the request (keeps the API-fallback path responsive).
+    connectionTimeout: 10000,
+    greetingTimeout: 10000,
+    socketTimeout: 20000
   });
   return smtpTransport;
 };
@@ -1723,45 +1895,73 @@ const sendMail = async (mailOptions) => {
   if (!toList || toList.length === 0 || !toList[0]?.email) {
     throw new Error('Email recipient is missing.');
   }
+  const replyTo = mailOptions.replyTo ? parseAddress(mailOptions.replyTo) : undefined;
   const payload = {
     sender,
     to: toList,
     subject: mailOptions.subject || '',
     htmlContent: mailOptions.html || '',
     textContent: mailOptions.text || undefined,
-    replyTo: mailOptions.replyTo ? parseAddress(mailOptions.replyTo) : undefined
+    replyTo
   };
 
-  const canUseBrevo = !!(process.env.BREVO_API_KEY && String(process.env.BREVO_API_KEY).trim());
-  let lastError = null;
+  const smtpTo = toList.map(t => t.email).join(', ');
 
-  if (canUseBrevo) {
-    try {
-      const res = await brevoEmailApi.sendTransacEmail(payload);
-      return { ok: true, provider: 'brevo', res };
-    } catch (error) {
-      lastError = error;
-      console.error('❌ Brevo send error:', getBrevoErrorDetails(error));
-    }
-  } else {
-    lastError = new Error('BREVO_API_KEY is missing');
-  }
-
+  // Build the available providers. The SMTP relay (the app's current email system)
+  // is tried first; the Brevo API stays as a fallback so nothing regresses.
+  const providers = [];
   if (isSmtpConfigured()) {
-    const transport = getSmtpTransport();
-    const smtpTo = toList.map(t => t.email).join(', ');
-    const smtpMail = {
-      from: `${sender.name} <${sender.email}>`,
-      to: smtpTo,
-      subject: payload.subject,
-      html: payload.htmlContent,
-      text: payload.textContent
-    };
-    const res = await transport.sendMail(smtpMail);
-    return { ok: true, provider: 'smtp', res };
+    providers.push({
+      name: 'smtp',
+      send: () => getSmtpTransport().sendMail({
+        from: `${sender.name} <${sender.email}>`,
+        to: smtpTo,
+        subject: payload.subject,
+        html: payload.htmlContent,
+        text: payload.textContent,
+        replyTo: replyTo ? `${replyTo.name} <${replyTo.email}>` : undefined
+      })
+    });
+  }
+  if (process.env.BREVO_API_KEY && String(process.env.BREVO_API_KEY).trim()) {
+    providers.push({
+      name: 'brevo',
+      send: () => brevoEmailApi.sendTransacEmail(payload)
+    });
+  }
+  if (providers.length === 0) {
+    throw new Error('No email provider configured. Set SMTP_* or BREVO_API_KEY.');
   }
 
-  throw lastError || new Error('Email send failed');
+  // Order the providers: the explicitly configured one (EMAIL_PROVIDER) first,
+  // then whichever provider last succeeded, so a blocked relay (e.g. SMTP) does
+  // not stall every send before the working provider is reached.
+  const configuredProvider = String(process.env.EMAIL_PROVIDER || '').toLowerCase();
+  const providerRank = (name) => {
+    if (configuredProvider === 'brevo-api' && name === 'brevo') return 0;
+    if (configuredProvider === 'smtp' && name === 'smtp') return 0;
+    if (name === preferredEmailProvider) return 1;
+    return 2;
+  };
+  providers.sort((a, b) => providerRank(a.name) - providerRank(b.name));
+
+  const failures = [];
+  for (const provider of providers) {
+    try {
+      const res = await provider.send();
+      preferredEmailProvider = provider.name;
+      console.log(`📧 Email sent via ${provider.name} to ${smtpTo} ("${payload.subject}")`);
+      return { ok: true, provider: provider.name, res };
+    } catch (error) {
+      const details = provider.name === 'brevo'
+        ? getBrevoErrorDetails(error)
+        : { message: error?.message, code: error?.code, response: error?.response };
+      console.error(`❌ Email send via ${provider.name} failed:`, details);
+      failures.push(`${provider.name}: ${error?.message || error}`);
+    }
+  }
+
+  throw new Error(`Email send failed (${failures.join(' | ')})`);
 };
 
 const EMAIL_THEME = {
@@ -1776,6 +1976,9 @@ const EMAIL_THEME = {
   white: '#FFFFFF',
   border: '#E2E8F0'
 };
+
+const SUPPORT_PHONE = '+358 413195610';
+const WHATSAPP_PHONE = '358413195610';
 
 // ==================== PREMIUM EMAIL TEMPLATE COMPONENTS ====================
 
@@ -2136,7 +2339,7 @@ const renderThemedEmail = ({
               <a href="https://www.facebook.com/share/1D9o7CoZB7/" class="social-link" target="_blank" rel="noopener" style="display:inline-block;line-height:0;text-decoration:none;background:transparent;border-radius:0;margin:0 6px 10px 6px;">
                 <img src="https://cdn-icons-png.flaticon.com/512/124/124010.png" alt="Facebook" class="social-icon" style="width:24px;height:24px;display:block;background:transparent;border-radius:0;border:0;outline:none;vertical-align:middle;">
               </a>
-              <a href="https://wa.me/+358440328124" class="social-link" target="_blank" rel="noopener" style="display:inline-block;line-height:0;text-decoration:none;background:transparent;border-radius:0;margin:0 6px 10px 6px;">
+              <a href="https://wa.me/${WHATSAPP_PHONE}" class="social-link" target="_blank" rel="noopener" style="display:inline-block;line-height:0;text-decoration:none;background:transparent;border-radius:0;margin:0 6px 10px 6px;">
                 <img src="https://cdn-icons-png.flaticon.com/512/733/733585.png" alt="WhatsApp" class="social-icon" style="width:24px;height:24px;display:block;background:transparent;border-radius:0;border:0;outline:none;vertical-align:middle;">
               </a>
               <a href="https://www.youtube.com/@yokebud" class="social-link" target="_blank" rel="noopener" style="display:inline-block;line-height:0;text-decoration:none;background:transparent;border-radius:0;margin:0 6px 10px 6px;">
@@ -2163,7 +2366,7 @@ const renderThemedEmail = ({
             <div class="contact-info">
               <p>Yokebud craft</p>
               <p>Kotopellonkatu 1A, 04200 Kerava, Finland</p>
-              <p>Email: info@yokebud.com | Phone: +358 440 328 124</p>
+              <p>Email: info@yokebud.com | Phone: ${SUPPORT_PHONE}</p>
             </div>
             
             <div class="copyright">
@@ -2333,7 +2536,7 @@ const renderAccountWelcomeEmail = (name) => {
 
 // 2. ORDER CONFIRMATION EMAIL
 const renderOrderConfirmationEmail = (orderId, customerInfo, items, totals) => {
-  const viewOrdersUrl = `${PUBLIC_SITE_URL}/UserProfile`;
+  const viewOrdersUrl = `${PUBLIC_SITE_URL}/UserProfile/orders`;
   const downloadUrl = `${PUBLIC_SITE_URL}/Checkout?orderId=${encodeURIComponent(orderId)}&download=invoice`;
 
   const itemsHtml = `
@@ -2408,9 +2611,19 @@ const renderOrderConfirmationEmail = (orderId, customerInfo, items, totals) => {
         </p>
       </div>
       
+      <div class="email-card">
+        <h3 class="card-title">What happens next</h3>
+        <ul style="color: ${EMAIL_THEME.textLight}; line-height: 1.8; padding-left: 20px; margin-bottom: 0;">
+          <li><strong style="color: ${EMAIL_THEME.text};">Processing:</strong> we prepare your order with care.</li>
+          <li><strong style="color: ${EMAIL_THEME.text};">Shipped:</strong> you receive an email with your tracking details.</li>
+          <li><strong style="color: ${EMAIL_THEME.text};">Delivered:</strong> your order arrives at your address.</li>
+        </ul>
+      </div>
+      
       <p class="content-text">
         We've received your order and are preparing it for shipment. You'll receive another email 
-        with tracking information once your order ships. Thank you for choosing Yokebud craft!
+        with tracking information once your order ships. You can follow every status update from your
+        account. Thank you for choosing Yokebud craft!
       </p>
     </div>
   `;
@@ -2419,10 +2632,10 @@ const renderOrderConfirmationEmail = (orderId, customerInfo, items, totals) => {
     title: 'Order Confirmation',
     subtitle: `Order #${orderId}`,
     contentHtml,
-    primaryCtaText: 'Download Invoice',
-    primaryCtaUrl: downloadUrl,
-    secondaryCtaText: 'View Orders',
-    secondaryCtaUrl: viewOrdersUrl,
+    primaryCtaText: 'View My Orders',
+    primaryCtaUrl: viewOrdersUrl,
+    secondaryCtaText: 'Download Invoice',
+    secondaryCtaUrl: downloadUrl,
     footerNote: 'Estimated delivery: 7-14 business days. For any questions, reply to this email.'
   });
 };
@@ -2761,32 +2974,16 @@ const renderNewsletterSection = ({
 const renderWeeklyNewsletterEmail = (subscriber, collections, token) => {
   const unsubscribeLink = `${PUBLIC_SITE_URL}/UnsubscribePage?token=${token}`;
   const newArrivals = Array.isArray(collections?.newArrivals) ? collections.newArrivals : [];
-  const discountedProducts = Array.isArray(collections?.discounted) ? collections.discounted : [];
-  const totalHighlights = newArrivals.length + discountedProducts.length;
-
-  const highlightsSummary = [
-    newArrivals.length > 0 ? `${newArrivals.length} latest upload${newArrivals.length > 1 ? 's' : ''}` : null,
-    discountedProducts.length > 0 ? `${discountedProducts.length} special deal${discountedProducts.length > 1 ? 's' : ''}` : null
-  ].filter(Boolean).join(' and ');
+  const totalHighlights = newArrivals.length;
 
   const newArrivalsHtml = renderNewsletterSection({
     title: 'Latest Uploads',
-    intro: 'Freshly uploaded products from the workshop, selected from the newest active items on the site.',
+    intro: 'Products uploaded or updated in the last seven days.',
     products: newArrivals,
     accentColor: '#111111',
     badgeBg: '#FFF4D8',
     badgeText: '#8A5A00',
     ctaText: 'View Product'
-  });
-
-  const discountedHtml = renderNewsletterSection({
-    title: 'Special Discounts',
-    intro: 'Current discounted products featured separately, so subscribers can spot active offers right away.',
-    products: discountedProducts,
-    accentColor: EMAIL_THEME.danger,
-    badgeBg: '#FDECEC',
-    badgeText: '#B42318',
-    ctaText: 'Claim Offer'
   });
 
   const contentHtml = `
@@ -2801,8 +2998,8 @@ const renderWeeklyNewsletterEmail = (subscriber, collections, token) => {
         </p>
         <p class="content-text" style="text-align: center; max-width: 520px; margin: 0 auto;">
           ${totalHighlights > 0
-      ? `We prepared ${escapeEmailHtml(highlightsSummary)} for this week's edition, with newly uploaded products and clearly separated offer items for faster browsing.`
-      : 'We prepared a curated weekly look at what is new on Yokebud craft.'}
+            ? `This week's edition includes ${totalHighlights} product${totalHighlights === 1 ? '' : 's'} uploaded or updated in the last seven days.`
+            : 'No products have been uploaded or updated in the last seven days.'}
         </p>
       </div>
 
@@ -2810,14 +3007,13 @@ const renderWeeklyNewsletterEmail = (subscriber, collections, token) => {
         <tr>
           <td style="padding: 18px 20px;">
             <div style="font-size: 14px; line-height: 23px; color: ${EMAIL_THEME.text};">
-              You are receiving the latest uploads directly from our store. Whenever a product has a live discount, it appears in its own dedicated section below instead of being mixed into the general product feed.
+              These cards are the products recently added or updated in our store. Older products are not repeated in this weekly update.
             </div>
           </td>
         </tr>
       </table>
 
       ${newArrivalsHtml}
-      ${discountedHtml}
 
       <table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" style="margin-top: 28px; border: 1px dashed ${EMAIL_THEME.primary}; border-radius: 14px; background: #FFF9ED;">
         <tr>
@@ -2836,13 +3032,13 @@ const renderWeeklyNewsletterEmail = (subscriber, collections, token) => {
 
   return renderThemedEmail({
     title: 'Weekly Product Highlights',
-    subtitle: 'Latest uploads and separate discount picks',
+    subtitle: 'Products added or updated in the last seven days',
     contentHtml,
     primaryCtaText: 'Browse All Products',
     primaryCtaUrl: `${PUBLIC_SITE_URL}/shop`,
     secondaryCtaText: 'Unsubscribe',
     secondaryCtaUrl: unsubscribeLink,
-    footerNote: `Need inspiration first? Explore the latest stories on our blog: <a href="${PUBLIC_SITE_URL}/blog" style="color:${EMAIL_THEME.primary}; text-decoration:none;">${PUBLIC_SITE_URL}/blog</a>`
+    footerNote: `<a href="${PUBLIC_SITE_URL}" style="color:${EMAIL_THEME.primary}; text-decoration:none;">Visit our website</a>`
   });
 };
 
@@ -3049,7 +3245,7 @@ const renderOTPEmail = (email, otp, type = 'registration') => {
             <a href="https://www.facebook.com/share/1D9o7CoZB7/" target="_blank" rel="noopener" style="display:inline-block;line-height:0;text-decoration:none;margin:0 6px 10px 6px;">
               <img src="https://cdn-icons-png.flaticon.com/512/124/124010.png" alt="Facebook" style="width:22px;height:22px;display:block;border:0;outline:none;">
             </a>
-            <a href="https://wa.me/+358440328124" target="_blank" rel="noopener" style="display:inline-block;line-height:0;text-decoration:none;margin:0 6px 10px 6px;">
+            <a href="https://wa.me/${WHATSAPP_PHONE}" target="_blank" rel="noopener" style="display:inline-block;line-height:0;text-decoration:none;margin:0 6px 10px 6px;">
               <img src="https://cdn-icons-png.flaticon.com/512/733/733585.png" alt="WhatsApp" style="width:22px;height:22px;display:block;border:0;outline:none;">
             </a>
             <a href="https://www.youtube.com/@yokebud" target="_blank" rel="noopener" style="display:inline-block;line-height:0;text-decoration:none;margin:0 6px 10px 6px;">
@@ -3074,7 +3270,7 @@ const renderOTPEmail = (email, otp, type = 'registration') => {
           <div class="contact-info">
             <p><strong>Yokebud craft</strong></p>
             <p>Kotopellonkatu 1A, 04200 Kerava, Finland</p>
-            <p>Email: info@yokebud.com | Phone: +358 440 328 124</p>
+            <p>Email: info@yokebud.com | Phone: ${SUPPORT_PHONE}</p>
           </div>
           <div class="copyright">
             &copy; ${new Date().getFullYear()} Yokebud craft. All rights reserved.
@@ -3088,7 +3284,7 @@ const renderOTPEmail = (email, otp, type = 'registration') => {
 
 // 7. ORDER STATUS UPDATE EMAIL
 const renderOrderStatusUpdateEmail = (orderId, status, customerInfo, trackingNumber = null, estimatedDeliveryDate = null) => {
-  const viewOrdersUrl = `${PUBLIC_SITE_URL}/UserProfile`;
+  const viewOrdersUrl = `${PUBLIC_SITE_URL}/UserProfile/orders`;
 
   const statusConfig = {
     'processing': { color: EMAIL_THEME.primary, icon: '🔄', title: 'Order Processing' },
@@ -3186,7 +3382,7 @@ const renderOrderStatusUpdateEmail = (orderId, status, customerInfo, trackingNum
 
 // Render estimated delivery date update email
 const renderEstimatedDeliveryUpdateEmail = (orderId, customerInfo, estimatedDeliveryDate) => {
-  const viewOrdersUrl = `${PUBLIC_SITE_URL}/UserProfile`;
+  const viewOrdersUrl = `${PUBLIC_SITE_URL}/UserProfile/orders`;
 
   const contentHtml = `
     <div class="content-section">
@@ -3343,7 +3539,7 @@ const renderContactFormConfirmationEmail = (name, email, message) => {
       
       <p class="content-text">
         We have received your message and our team will get back to you within 24 hours. 
-        For urgent inquiries, you can also reach us on WhatsApp at +358 440 328 124.
+        For urgent inquiries, you can also reach us on WhatsApp at ${SUPPORT_PHONE}.
       </p>
       
       <div class="email-card" style="background: linear-gradient(135deg, ${EMAIL_THEME.light}, #EDF2F7);">
@@ -3407,6 +3603,186 @@ const renderInquiryNotificationEmail = (recipientName, senderName, inquiryNumber
     primaryCtaText: isToAdmin ? 'View in Admin Panel' : 'View Message',
     primaryCtaUrl: isToAdmin ? adminUrl : inquiryUrl,
     footerNote: isToAdmin ? 'Automated admin notification.' : 'Please do not reply directly to this email.'
+  });
+};
+
+// 9.6. CUSTOM LASER ORDER EMAILS
+const ADMIN_EMAIL = process.env.ADMIN_EMAIL || 'yokebud@gmail.com';
+const ADMIN_PANEL_URL = process.env.ADMIN_URL || `${PUBLIC_SITE_URL}/admin`;
+const CUSTOM_ORDER_STATUS_LABELS = {
+  pending: 'Pending Review',
+  reviewed: 'Reviewed',
+  in_progress: 'In Progress',
+  completed: 'Completed',
+  cancelled: 'Cancelled'
+};
+
+const escapeHtml = (value) => String(value ?? '')
+  .replace(/&/g, '&amp;')
+  .replace(/</g, '&lt;')
+  .replace(/>/g, '&gt;')
+  .replace(/"/g, '&quot;')
+  .replace(/'/g, '&#39;');
+
+const formatCustomOrderDimensions = (order) => {
+  const parts = [];
+  if (order.width) parts.push(`${Number(order.width)}cm`);
+  if (order.height) parts.push(`${Number(order.height)}cm`);
+  if (order.depth) parts.push(`${Number(order.depth)}cm`);
+  return parts.length ? parts.join(' × ') : 'Not specified';
+};
+
+const labelCustomOrderStatus = (status) =>
+  CUSTOM_ORDER_STATUS_LABELS[status] || String(status || '').replace(/_/g, ' ').replace(/\b\w/g, c => c.toUpperCase());
+
+const buildCustomOrderDetailsCard = (order) => `
+  <div class="email-card">
+    <h3 class="card-title">Order #${order.id}</h3>
+    <p style="margin-bottom: 10px;"><strong>Project:</strong> ${escapeHtml(order.title)}</p>
+    <p style="margin-bottom: 10px;"><strong>Category:</strong> ${escapeHtml(order.category || 'N/A')}</p>
+    <p style="margin-bottom: 10px;"><strong>Material:</strong> ${escapeHtml(order.material || 'N/A')}</p>
+    <p style="margin-bottom: 10px;"><strong>Dimensions (W × H × D):</strong> ${formatCustomOrderDimensions(order)}</p>
+    <p style="margin-bottom: 0;"><strong>Description:</strong><br>${escapeHtml(order.description).replace(/\n/g, '<br>')}</p>
+  </div>
+`;
+
+// Admin notification for a newly submitted custom laser order
+const renderCustomLaserOrderAdminEmail = (order) => {
+  const customerName = [order.first_name, order.last_name].filter(Boolean).join(' ') || 'Guest';
+
+  const contentHtml = `
+    <div class="content-section">
+      <div style="text-align: center; margin-bottom: 30px;">
+        <h2 class="content-title">New Custom Laser Order</h2>
+        <p class="content-text">
+          A customer has submitted a new custom order request. Review the details and set the price to continue.
+        </p>
+      </div>
+
+      ${buildCustomOrderDetailsCard(order)}
+
+      <div class="email-card">
+        <h3 class="card-title">Customer Information</h3>
+        <p style="margin-bottom: 8px;"><strong>Name:</strong> ${escapeHtml(customerName)}</p>
+        <p style="margin-bottom: 8px;"><strong>Email:</strong> ${escapeHtml(order.email || 'N/A')}</p>
+        <p style="margin-bottom: 0;"><strong>Phone:</strong> ${escapeHtml(order.phone || 'N/A')}</p>
+      </div>
+
+      <p class="content-text">
+        Open the admin panel to review the request, set a price and activate checkout for the customer.
+      </p>
+    </div>
+  `;
+
+  return renderThemedEmail({
+    title: 'New Custom Order Request',
+    subtitle: `Custom Laser Order #${order.id}`,
+    contentHtml,
+    primaryCtaText: 'Review in Admin Panel',
+    primaryCtaUrl: `${ADMIN_PANEL_URL}/orders`,
+    footerNote: 'Automated notification for Yokebud craft admins.'
+  });
+};
+
+// Customer confirmation for a newly submitted custom laser order
+const renderCustomLaserOrderConfirmationEmail = (order) => {
+  const firstName = order.first_name || 'there';
+
+  const contentHtml = `
+    <div class="content-section">
+      <div style="text-align: center; margin-bottom: 30px;">
+        <h2 class="content-title">Custom Order Received</h2>
+        <p class="content-text">
+          Hi ${escapeHtml(firstName)}, thank you! We have successfully received your custom laser
+          order request and our team will begin reviewing it shortly.
+        </p>
+      </div>
+
+      ${buildCustomOrderDetailsCard(order)}
+
+      <div class="email-card">
+        <h3 class="card-title">What happens next</h3>
+        <ul style="color: ${EMAIL_THEME.textLight}; line-height: 1.8; padding-left: 20px; margin-bottom: 0;">
+          <li><strong style="color: ${EMAIL_THEME.text};">Review:</strong> our team reviews your project details.</li>
+          <li><strong style="color: ${EMAIL_THEME.text};">Quotation:</strong> we set a price and notify you by email.</li>
+          <li><strong style="color: ${EMAIL_THEME.text};">Checkout:</strong> once approved, checkout is unlocked for you.</li>
+          <li><strong style="color: ${EMAIL_THEME.text};">Production &amp; delivery:</strong> we craft and ship your order and keep you updated.</li>
+        </ul>
+      </div>
+
+      <p class="content-text">
+        You can track the status of this order at any time from your account.
+      </p>
+    </div>
+  `;
+
+  return renderThemedEmail({
+    title: 'Custom Order Received',
+    subtitle: `Custom Laser Order #${order.id}`,
+    contentHtml,
+    primaryCtaText: 'View My Orders',
+    primaryCtaUrl: `${PUBLIC_SITE_URL}/UserProfile/orders?subtab=custom`,
+    footerNote: 'You are receiving this email because you submitted a custom order at Yokebud craft.'
+  });
+};
+
+// Customer notification when their custom laser order is updated
+const renderCustomLaserOrderUpdateEmail = (order, updates = {}) => {
+  const firstName = order.first_name || 'there';
+  const statusLabel = labelCustomOrderStatus(order.status);
+  const priceValue = Number(order.price || 0);
+  const hasPrice = priceValue > 0;
+  const checkoutActive = Boolean(order.checkout_active);
+
+  const changes = [];
+  if (updates.statusChanged) changes.push(`Status updated to <strong>${escapeHtml(statusLabel)}</strong>`);
+  if (updates.priceChanged && hasPrice) changes.push(`Price set to <strong>€${priceValue.toFixed(2)}</strong>`);
+  if (updates.checkoutActivated) changes.push('<strong>Checkout is now available</strong>');
+
+  const changesHtml = changes.length
+    ? `<ul style="color: ${EMAIL_THEME.textLight}; line-height: 1.8; padding-left: 20px; margin-bottom: 0;">
+        ${changes.map(item => `<li>${item}</li>`).join('')}
+      </ul>`
+    : `<p class="content-text" style="margin-bottom: 0;">Your order details have been updated.</p>`;
+
+  const contentHtml = `
+    <div class="content-section">
+      <div style="text-align: center; margin-bottom: 30px;">
+        <h2 class="content-title">Custom Order Update</h2>
+        <p class="content-text">
+          Hi ${escapeHtml(firstName)}, there is an update on your custom laser order.
+        </p>
+      </div>
+
+      <div class="email-card">
+        <h3 class="card-title">What changed</h3>
+        ${changesHtml}
+      </div>
+
+      ${buildCustomOrderDetailsCard(order)}
+
+      <div class="email-card">
+        <h3 class="card-title">Current Status</h3>
+        <p style="margin-bottom: 8px;"><strong>Status:</strong> ${escapeHtml(statusLabel)}</p>
+        <p style="margin-bottom: 8px;"><strong>Price:</strong> ${hasPrice ? `€${priceValue.toFixed(2)}` : 'To be confirmed'}</p>
+        <p style="margin-bottom: 0;"><strong>Checkout:</strong> ${checkoutActive ? 'Available' : 'Not available yet'}</p>
+      </div>
+
+      <p class="content-text">
+        ${checkoutActive
+          ? 'Great news — checkout is now open for this order. Click the button below to complete your order.'
+          : 'We will notify you again as soon as your order is ready for checkout.'}
+      </p>
+    </div>
+  `;
+
+  return renderThemedEmail({
+    title: checkoutActive ? 'Ready for Checkout' : 'Custom Order Update',
+    subtitle: `Custom Laser Order #${order.id}`,
+    contentHtml,
+    primaryCtaText: checkoutActive ? 'Complete Checkout' : 'View My Orders',
+    primaryCtaUrl: `${PUBLIC_SITE_URL}/UserProfile/orders?subtab=custom`,
+    footerNote: 'You are receiving this email because you submitted a custom order at Yokebud craft.'
   });
 };
 
@@ -3818,6 +4194,82 @@ const sendInquiryNotification = async (inquiry, message, senderType) => {
   }
 };
 
+// Send custom laser order notification to admin (new request)
+const sendCustomLaserOrderAdminEmail = async (order) => {
+  if (!order) return false;
+  const html = renderCustomLaserOrderAdminEmail(order);
+  const mailOptions = {
+    from: process.env.EMAIL_FROM || 'Yokebud craft System <yokebud@gmail.com>',
+    to: ADMIN_EMAIL,
+    replyTo: order.email || undefined,
+    subject: `🛠️ New Custom Laser Order #${order.id} - ${order.title}`,
+    html,
+    priority: 'high'
+  };
+
+  try {
+    await sendMail(mailOptions);
+    console.log(`📧 Custom laser order #${order.id} notification sent to admin (${ADMIN_EMAIL})`);
+    return true;
+  } catch (error) {
+    console.error('❌ Custom laser order admin email error:', error?.message || error);
+    return false;
+  }
+};
+
+// Send custom laser order confirmation email to the customer (order received)
+const sendCustomLaserOrderConfirmationEmail = async (order) => {
+  if (!order || !order.email) {
+    console.warn(`⚠️ Custom laser order #${order?.id ?? 'unknown'} confirmation skipped: customer email missing`);
+    return false;
+  }
+  const html = renderCustomLaserOrderConfirmationEmail(order);
+  const mailOptions = {
+    from: process.env.EMAIL_FROM || 'Yokebud craft <yokebud@gmail.com>',
+    to: order.email,
+    subject: `✅ Custom Order Received #${order.id} - Yokebud craft`,
+    html,
+    priority: 'high'
+  };
+
+  try {
+    await sendMail(mailOptions);
+    console.log(`📧 Custom laser order #${order.id} confirmation sent to ${order.email}`);
+    return true;
+  } catch (error) {
+    console.error('❌ Custom laser order confirmation email error:', error?.message || error);
+    return false;
+  }
+};
+
+// Send custom laser order update email to the customer
+const sendCustomLaserOrderUpdateEmail = async (order, updates = {}) => {
+  if (!order || !order.email) {
+    console.warn(`⚠️ Custom laser order #${order?.id ?? 'unknown'} update skipped: customer email missing`);
+    return false;
+  }
+  const html = renderCustomLaserOrderUpdateEmail(order, updates);
+  const subject = updates.checkoutActivated
+    ? `✅ Your custom order #${order.id} is ready for checkout - Yokebud craft`
+    : `📝 Update on your custom order #${order.id} - Yokebud craft`;
+  const mailOptions = {
+    from: process.env.EMAIL_FROM || 'Yokebud craft <yokebud@gmail.com>',
+    to: order.email,
+    subject,
+    html,
+    priority: 'high'
+  };
+
+  try {
+    await sendMail(mailOptions);
+    console.log(`📧 Custom laser order #${order.id} update email sent to ${order.email}`);
+    return true;
+  } catch (error) {
+    console.error('❌ Custom laser order update email error:', error?.message || error);
+    return false;
+  }
+};
+
 // Send password reset email
 const sendPasswordResetEmail = async (email, resetToken) => {
   const html = renderPasswordResetEmail(email, resetToken);
@@ -3881,14 +4333,25 @@ const generateProductSEO = (name, description, price, imageUrls) => {
 
 const ensureUniqueSlug = async (connection, baseSlug, table = 'products') => {
   let slug = baseSlug;
-  let suffix = 1;
-  while (true) {
-    const [rows] = await connection.query(`SELECT id FROM ${table} WHERE slug = ? LIMIT 1`, [slug]);
-    if (!rows || rows.length === 0) return slug;
-    slug = `${baseSlug}-${suffix++}`;
-  }
-};
-
+    let suffix = 1;
+      while (true) {
+          const [rows] = await connection.query(`SELECT id FROM ${table} WHERE slug = ? LIMIT 1`, [slug]);
+              if (!rows || rows.length === 0) return slug;
+                  slug = `${baseSlug}-${suffix++}`;
+                    }
+                    };
+                    
+const ensureUniqueSKU = async (connection, baseSKU) => {
+  let sku = String(baseSKU || 'SKU').trim();
+    if (!sku) sku = 'SKU';
+      let suffix = 1;
+        while (true) {
+            const [rows] = await connection.query('SELECT id FROM products WHERE sku = ? LIMIT 1', [sku]);
+                if (!rows || rows.length === 0) return sku;
+                    sku = `${baseSKU}-${suffix++}`;
+                      }
+                      };
+                      
 const validateProductPayload = (payload) => {
   const {
     name,
@@ -4074,7 +4537,7 @@ async function generateSitemapXmlFromDb({ type = 'all' } = {}) {
             parts.push('      <image:geo_location>Helsinki, Finland</image:geo_location>');
             parts.push('    </image:image>');
           }
-        } catch { }
+        } catch {}
       }
       parts.push('  </url>');
       return parts.join('\n');
@@ -4406,6 +4869,14 @@ const generateToken = (userId) => {
   );
 };
 
+const generateAdminToken = () => {
+  return jwt.sign(
+    { type: 'admin', issuedAt: Date.now() },
+    JWT_SECRET,
+    { expiresIn: '365d' }
+  );
+};
+
 // Generate unique inquiry ID
 const generateInquiryId = (userId, productId) => {
   return `inq_${userId}_${productId}_${Date.now()}`;
@@ -4424,4210 +4895,252 @@ const notificationTimers = new Map();
 
 const checkUnreadMessageReminders = async () => {
   try {
-    const connection = await pool.getConnection();
-    const [inquiries] = await connection.query('SELECT id, customer_email, customer_name, product_data, messages FROM inquiry_conversations');
-    connection.release();
-    for (const inquiry of inquiries) {
-      const product = (() => { try { return JSON.parse(inquiry.product_data || '{}'); } catch { return {}; } })();
-      const messages = (() => { try { return JSON.parse(inquiry.messages || '[]'); } catch { return []; } })();
-      let changed = false;
-      for (let i = 0; i < messages.length; i++) {
-        const msg = messages[i];
-        const ts = msg && msg.timestamp ? new Date(msg.timestamp).getTime() : 0;
-        if (!msg || msg.is_read) continue;
-        if (!ts || isNaN(ts)) continue;
-        if ((Date.now() - ts) < 60 * 60 * 1000) continue;
-        if (msg.reminder_sent) continue;
-        const subject = 'Reminder: Unviewed message in your conversation';
-        const preview = String(msg.message || '').trim().slice(0, 140);
-        const content = `<p style="margin:0 0 12px 0;color:${EMAIL_THEME.textLight};">A new message has remained unviewed for over 1 hour in your conversation about <span style="color:${EMAIL_THEME.text};font-weight:700;">${product.product_name || 'your product'}</span>.</p><div style="background:#0D0D0D;border:1px solid #1a1a1a;border-radius:12px;padding:16px;margin-top:8px;"><div style="color:${EMAIL_THEME.textLight};font-size:12px;margin-bottom:6px;">Message preview</div><div style="color:${EMAIL_THEME.text};line-height:1.6;">${preview || 'No text'}</div></div>`;
-        const clientUrl = `${process.env.CLIENT_URL || 'https://www.yokebud.fi'}/messages`;
-        const adminUrl = `${process.env.ADMIN_URL || 'https://www.yokebud.fi/admin/inquiries'}`;
-        const userHtml = renderThemedEmail({ title: 'Yokebud craft', subtitle: 'Message Reminder', contentHtml: content, ctaText: 'Open Conversation', ctaUrl: clientUrl });
-        const adminHtml = renderThemedEmail({ title: 'Yokebud craft', subtitle: 'Message Reminder', contentHtml: content, ctaText: 'Review Inquiry', ctaUrl: adminUrl });
-        const mailUser = { from: process.env.EMAIL_FROM || 'Yokebud craft <yokebud@gmail.com>', to: inquiry.customer_email, subject, html: userHtml };
-        const mailAdmin = { from: process.env.EMAIL_FROM || 'Yokebud craft <yokebud@gmail.com>', to: 'yokebud@gmail.com', subject: `${subject} - ${inquiry.customer_name || ''}`, html: adminHtml };
-        try { await sendMail(mailUser); } catch { }
-        try { await sendMail(mailAdmin); } catch { }
-        messages[i] = { ...msg, reminder_sent: true };
-        changed = true;
-      }
-      if (changed) {
-        const conn2 = await pool.getConnection();
-        await conn2.query('UPDATE inquiry_conversations SET messages = ?, updated_at = NOW() WHERE id = ?', [JSON.stringify(messages), inquiry.id]);
-        conn2.release();
-      }
-    }
-  } catch { }
-};
-
-setInterval(() => { checkUnreadMessageReminders(); }, 5 * 60 * 1000);
-
-// Create PaymentIntent endpoint for Stripe Checkout (simple, server-side)
-app.post('/api/create-payment-intent', async (req, res) => {
-  if (!stripe) {
-    return res.status(500).json({ success: false, message: 'Stripe not configured on server' });
-  }
-
-  try {
-    const { amount, currency = 'usd' } = req.body;
-
-    if (!amount || isNaN(Number(amount))) {
-      return res.status(400).json({ success: false, message: 'Invalid amount' });
-    }
-
-    // Stripe expects amount in cents
-    const amountInCents = Math.round(Number(amount) * 100);
-
-    const paymentIntent = await stripe.paymentIntents.create({
-      amount: amountInCents,
-      currency,
-      automatic_payment_methods: { enabled: true },
-      automatic_tax: { enabled: true },
-    });
-
-    return res.json({ success: true, clientSecret: paymentIntent.client_secret, id: paymentIntent.id });
-  } catch (err) {
-    console.error('Error creating payment intent:', err);
-    return res.status(500).json({ success: false, message: err.message || 'Stripe error' });
-  }
-});
-
-// Create Stripe Checkout Session for redirect-to-checkout flow
-app.post('/api/create-checkout-session', async (req, res) => {
-  if (!stripe) {
-    return res.status(500).json({ success: false, message: 'Stripe not configured on server' });
-  }
-
-  try {
-    const {
-      items = [],
-      currency = 'eur',
-      customer = {},
-      totals = null,
-      shippingMethod = 'automatic',
-      successUrl,
-      cancelUrl,
-      shipping = 0
-    } = req.body || {};
-
-    // Normalize items and compute server-side shipping from server-trusted rules
-    const normalizedItems = (Array.isArray(items) ? items : []).map(it => ({
-      ...it,
-      free_shipping: getNormalizedFreeShippingConfig(it).enabled,
-      free_shipping_min_amount: getNormalizedFreeShippingConfig(it).minimumAmount
-    }));
-
-    const computeServerShippingSimple = (itemsArr, country, city) => {
-      if (!itemsArr || itemsArr.length === 0) return 0;
-      const countryRates = {
-        "Finland": { base: 3.0, zones: { "Helsinki": 2.5, "Espoo": 2.5, "Tampere": 2.8, "Vantaa": 2.5, "Oulu": 3.2, "Turku": 2.8 } },
-        "Sweden": { base: 8.0 },
-        "Norway": { base: 10.0 },
-        "Denmark": { base: 8.0 },
-        "Germany": { base: 12.0 },
-        "France": { base: 12.0 },
-        "United Kingdom": { base: 15.0 },
-        "United States": { base: 30.0, zones: { "New York": 28, "California": 32, "Texas": 31, "Florida": 30 } },
-        "Canada": { base: 35.0 },
-        "Australia": { base: 40.0 },
-        "Japan": { base: 35.0 },
-        "China": { base: 38.0 },
-        "India": { base: 42.0 }
-      };
-      const weightBrackets = [
-        { max: 0.5, rate: 0 }, { max: 1, rate: 0 }, { max: 2, rate: 3 }, { max: 5, rate: 8 }, { max: 10, rate: 15 }, { max: 20, rate: 25 }, { max: Infinity, rate: 40 }
-      ];
-      const defaultCountryConfig = { base: 15.0 };
-      const totalActualWeight = itemsArr.reduce((sum, item) => {
-        let itemWeight = 0.2;
-        const category = (item.category || (item.product && item.product.category) || '').toString().toLowerCase();
-        if (item.shipping) itemWeight = Number(item.shipping) || itemWeight;
-        else if (item.weight) itemWeight = Number(item.weight) || itemWeight;
-        else if (item.product && item.product.shipping) itemWeight = Number(item.product.shipping) || itemWeight;
-        else if (item.product && item.product.weight) itemWeight = Number(item.product.weight) || itemWeight;
-        else {
-          if (category.includes('hoodie') || category.includes('hoody')) itemWeight = 0.6;
-          else if (category.includes('apparel') || category.includes('tshirt') || category.includes('t-shirt') || category.includes('clothing')) itemWeight = 0.25;
-          else if (category.includes('jewelry') || category.includes('accessory')) itemWeight = 0.1;
-          else if (category.includes('mug') || category.includes('ceramic')) itemWeight = 0.5;
-        }
-        return sum + (itemWeight * (Number(item.quantity) || 1));
-      }, 0);
-      const totalVolumetricWeight = itemsArr.reduce((sum, item) => {
-        let dimensions = null;
-        if (item.customization_dimensions || (item.product && item.product.customization_dimensions)) {
-          dimensions = item.customization_dimensions || (item.product && item.product.customization_dimensions);
-          if (typeof dimensions === 'string') {
-            try { dimensions = JSON.parse(dimensions); } catch (e) { dimensions = null; }
-          }
-        }
-        if (!dimensions) return sum;
-        const h = Number(dimensions.height?.value || 0);
-        const w = Number(dimensions.width?.value || 0);
-        const t = Number(dimensions.thickness?.value || 0);
-        const itemVol = (h * w * t) / 5000;
-        return sum + (itemVol * (Number(item.quantity) || 1));
-      }, 0);
-      const billableWeight = Math.max(totalActualWeight, totalVolumetricWeight, 0.1);
-      const countryConfig = (countryRates[country] || defaultCountryConfig);
-      let baseRate = countryConfig.base;
-      if (countryConfig.zones && city && countryConfig.zones[city]) baseRate = countryConfig.zones[city];
-      let weightSurcharge = 0;
-      for (const bracket of weightBrackets) { if (billableWeight <= bracket.max) { weightSurcharge = bracket.rate; break; } }
-      const packagingCost = Math.min(billableWeight * 0.5, 5.0);
-      const totalShipping = baseRate + weightSurcharge + packagingCost;
-      return Math.round(totalShipping * 100) / 100;
-    };
-
-    const promoDiscount = Number(totals?.promoDiscount || totals?.promo || 0) || 0;
-    const subtotal = Number(totals?.subtotal);
-    const merchandiseTotal = Math.max(
-      (Number.isFinite(subtotal) ? subtotal : calculateItemsMerchandiseTotal(normalizedItems)) - promoDiscount,
-      0
-    );
-    const freeShippingStatus = getFreeShippingStatus(normalizedItems, merchandiseTotal);
-    const requestedShippingMethod = String(totals?.shippingMethod || shippingMethod || 'automatic');
-    const effectiveShippingMethod = requestedShippingMethod === 'pickup'
-      ? 'pickup'
-      : (freeShippingStatus.qualifies ? 'free' : 'automatic');
-    const serverShippingForSession = effectiveShippingMethod === 'automatic'
-      ? computeServerShippingSimple(normalizedItems, (customer && customer.country) || '', (customer && customer.city) || '')
-      : 0;
-    const shippingToUse = effectiveShippingMethod === 'automatic'
-      ? Number(serverShippingForSession ?? shipping ?? 0)
-      : 0;
-
-    if (!Array.isArray(items) || items.length === 0) {
-      return res.status(400).json({ success: false, message: 'No items provided' });
-    }
-
-    const origin = (req.headers.origin || process.env.CLIENT_URL || 'http://localhost:5173');
-
-    const line_items = items.map((item) => {
-      const unit = Number(item.discounted_price || item.price || 0);
-      const qty = Number(item.quantity || 1);
-      const name = item.product_name || item.name || `Product ${item.id || ''}`;
-      const images = Array.isArray(item.product_photos) ? item.product_photos.filter(Boolean) : [];
-      return {
-        price_data: {
-          currency,
-          product_data: {
-            name,
-            images: images.slice(0, 1)
-          },
-          unit_amount: Math.round(unit * 100)
-        },
-        quantity: qty
-      };
-    });
-
-    if (shippingToUse && Number(shippingToUse) > 0) {
-      line_items.push({
-        price_data: {
-          currency,
-          product_data: { name: 'Shipping' },
-          unit_amount: Math.round(Number(shippingToUse) * 100)
-        },
-        quantity: 1
-      });
-    }
-
-    const session = await stripe.checkout.sessions.create({
-      mode: 'payment',
-      line_items,
-      payment_method_types: ['card'],
-      customer_email: customer.email || undefined,
-      success_url: successUrl || `${origin}/Checkout?session_id={CHECKOUT_SESSION_ID}`,
-      cancel_url: cancelUrl || `${origin}/cart`,
-      billing_address_collection: 'auto',
-      phone_number_collection: { enabled: false }
-    });
-
-    return res.json({ success: true, url: session.url, id: session.id });
-  } catch (err) {
-    return res.status(500).json({ success: false, message: err.message || 'Stripe error' });
-  }
-});
-
-
-// Update admin_unread_count endpoint
-app.put('/api/inquiries/:inquiryId/admin-unread', async (req, res) => {
-  let connection;
-  try {
-    const { inquiryId } = req.params;
-    const { admin_unread_count } = req.body;
-
-    connection = await pool.getConnection();
-
-    await connection.query(
-      'UPDATE inquiry_conversations SET admin_unread_count = ?, updated_at = NOW() WHERE id = ?',
-      [admin_unread_count, inquiryId]
-    );
-
-    connection.release();
-
-    res.json({
-      success: true,
-      message: 'Admin unread count updated successfully'
-    });
-  } catch (error) {
-    console.error('Error updating admin unread count:', error);
-    if (connection) connection.release();
-    res.status(500).json({
-      success: false,
-      message: 'Failed to update admin unread count'
-    });
-  }
-});
-
-
-// ==================== ENHANCED MESSAGE HANDLING WITH UNREAD COUNTS ====================
-
-// Enhanced Socket.IO for real-time messaging with unread counts
-io.on('connection', (socket) => {
-  console.log('User connected:', socket.id);
-
-  // Handle new message with optimized unread counts
-  socket.on('send_message', async (data) => {
-    try {
-      const { inquiryId, message, senderType, files = [], temporaryId } = data;
-
-      console.log('Received message via socket:', { inquiryId, message, senderType, temporaryId });
-
       const connection = await pool.getConnection();
-
-      // Get current inquiry
-      const [inquiries] = await connection.query(
-        'SELECT * FROM inquiry_conversations WHERE id = ?',
-        [inquiryId]
-      );
-
-      if (inquiries.length === 0) {
-        connection.release();
-        socket.emit('message_error', { error: 'Inquiry not found', temporaryId });
-        return;
-      }
-
-      const inquiry = inquiries[0];
-      const currentMessages = JSON.parse(inquiry.messages || '[]');
-
-      // Create new message
-      const newMessage = {
-        id: uuidv4(),
-        sender_type: senderType,
-        message: message,
-        files: files,
-        timestamp: new Date().toISOString(),
-        is_read: false
-      };
-
-      // Add to messages array
-      currentMessages.push(newMessage);
-
-      // Calculate unread counts based on sender
-      let newUnreadCount = inquiry.unread_count || 0;
-      let newAdminUnreadCount = inquiry.admin_unread_count || 0;
-      let hasNewMessage = inquiry.has_new_message || false;
-
-      if (senderType === 'admin') {
-        // Admin sent message - increment user's unread count
-        newUnreadCount += 1;
-        hasNewMessage = true;
-      } else {
-        // User sent message - increment admin's unread count
-        newAdminUnreadCount += 1;
-        hasNewMessage = true;
-      }
-
-      console.log(`Unread counts - User: ${newUnreadCount}, Admin: ${newAdminUnreadCount}, Sender: ${senderType}`);
-
-      // Update inquiry in database
-      await connection.query(
-        `UPDATE inquiry_conversations SET 
-          messages = ?, 
-          last_activity = NOW(),
-          updated_at = NOW(),
-          unread_count = ?,
-          admin_unread_count = ?,
-          has_new_message = ?,
-          status = CASE 
-            WHEN status = 'new' AND ? = 'admin' THEN 'processing'
-            WHEN status = 'new' AND ? = 'user' THEN 'pending'
-            ELSE status
-          END
-         WHERE id = ?`,
-        [JSON.stringify(currentMessages), newUnreadCount, newAdminUnreadCount, hasNewMessage, senderType, senderType, inquiryId]
-      );
-
-      connection.release();
-
-      // Emit message to all clients in the room
-      io.to(inquiryId).emit('new_message', {
-        ...newMessage,
-        inquiryId: inquiryId,
-        temporaryId: temporaryId
-      });
-
-      // Send confirmation back to sender
-      socket.emit('message_sent', {
-        success: true,
-        message: newMessage,
-        temporaryId: temporaryId
-      });
-
-      // REAL-TIME NOTIFICATION: Only show toast for relevant users
-      if (senderType === 'admin') {
-        // Notify user about new admin message
-        io.to(`user_${inquiry.user_id}`).emit('new_admin_message', {
-          type: 'new_message',
-          inquiryId: inquiryId,
-          message: message,
-          inquiryNumber: inquiry.inquiry_number,
-          productName: JSON.parse(inquiry.product_data).product_name,
-          unreadCount: newUnreadCount,
-          timestamp: new Date().toISOString()
-        });
-
-        // Update navbar notification for user
-        io.to(`user_${inquiry.user_id}`).emit('unread_count_update', {
-          userId: inquiry.user_id,
-          totalUnread: newUnreadCount
-        });
-        try { await sendInquiryNotification(inquiry, message, 'admin'); } catch (e) { console.error('Inquiry email error:', e); }
-      } else {
-        // Notify admin about new user message
-        io.emit('admin_new_message', {
-          type: 'new_user_message',
-          inquiryId: inquiryId,
-          customerName: inquiry.customer_name,
-          productName: JSON.parse(inquiry.product_data).product_name,
-          message: message,
-          adminUnreadCount: newAdminUnreadCount,
-          hasNewMessage: hasNewMessage,
-          timestamp: new Date().toISOString()
-        });
-      }
-
-      console.log('Message saved and broadcasted:', newMessage.id);
-
-    } catch (error) {
-      console.error('Socket message error:', error);
-      socket.emit('message_error', {
-        error: 'Failed to send message',
-        temporaryId: data.temporaryId
-      });
-    }
-  });
-
-  // Mark messages as read with unread count updates
-  socket.on('mark_messages_read', async (data) => {
-    try {
-      const { inquiryId, userId, userType } = data;
-      const connection = await pool.getConnection();
-
-      // Get current inquiry
-      const [inquiries] = await connection.query(
-        'SELECT * FROM inquiry_conversations WHERE id = ?',
-        [inquiryId]
-      );
-
-      if (inquiries.length > 0) {
-        const inquiry = inquiries[0];
-        const currentMessages = JSON.parse(inquiry.messages || '[]');
-
-        // Mark messages as read based on user type and set status
-        const updatedMessages = currentMessages.map(msg => {
-          if (userType === 'user' && msg.sender_type === 'admin') {
-            return { ...msg, is_read: true, status: 'read' };
-          } else if (userType === 'admin' && msg.sender_type === 'user') {
-            return { ...msg, is_read: true, status: 'read' };
-          }
-          return msg;
-        });
-
-        // Calculate new unread counts
-        let newUnreadCount = inquiry.unread_count || 0;
-        let newAdminUnreadCount = inquiry.admin_unread_count || 0;
-        let hasNewMessage = inquiry.has_new_message;
-
-        if (userType === 'user') {
-          // User is reading - reset user's unread count
-          newUnreadCount = 0;
-        } else if (userType === 'admin') {
-          // Admin is reading - reset admin's unread count
-          newAdminUnreadCount = 0;
-        }
-
-        // Check if there are still any unread messages
-        hasNewMessage = newUnreadCount > 0 || newAdminUnreadCount > 0;
-
-        console.log(`Marking messages read - User: ${newUnreadCount}, Admin: ${newAdminUnreadCount}, UserType: ${userType}`);
-
-        // Update in database
-        await connection.query(
-          'UPDATE inquiry_conversations SET messages = ?, unread_count = ?, admin_unread_count = ?, has_new_message = ?, updated_at = NOW() WHERE id = ?',
-          [JSON.stringify(updatedMessages), newUnreadCount, newAdminUnreadCount, hasNewMessage, inquiryId]
-        );
-
-        connection.release();
-
-        // Notify all clients in the room
-        io.to(inquiryId).emit('messages_read', {
-          inquiryId: inquiryId,
-          userType: userType,
-          newUnreadCount: newUnreadCount,
-          newAdminUnreadCount: newAdminUnreadCount,
-          hasNewMessage: hasNewMessage
-        });
-
-        // Update navbar notifications
-        if (userType === 'user' && userId) {
-          // Get total unread count for user
-          const [userInquiries] = await connection.query(
-            'SELECT SUM(unread_count) as total_unread FROM inquiry_conversations WHERE user_id = ?',
-            [userId]
-          );
-          const totalUnread = userInquiries[0].total_unread || 0;
-
-          io.to(`user_${userId}`).emit('unread_count_update', {
-            userId: userId,
-            totalUnread: totalUnread
-          });
-        } else if (userType === 'admin') {
-          // Get total admin unread count
-          const [adminInquiries] = await connection.query(
-            'SELECT SUM(admin_unread_count) as total_admin_unread FROM inquiry_conversations'
-          );
-          const totalAdminUnread = adminInquiries[0].total_admin_unread || 0;
-
-          io.emit('admin_unread_count_update', {
-            totalAdminUnread: totalAdminUnread
-          });
-        }
-      }
-    } catch (error) {
-      console.error('Error marking messages as read:', error);
-    }
-  });
-
-  // Get unread counts
-  socket.on('get_unread_counts', async (data) => {
-    try {
-      const { userId, userType } = data;
-      const connection = await pool.getConnection();
-
-      if (userType === 'user') {
-        const [result] = await connection.query(
-          'SELECT SUM(unread_count) as total_unread FROM inquiry_conversations WHERE user_id = ?',
-          [userId]
-        );
-        const totalUnread = result[0].total_unread || 0;
-
-        socket.emit('unread_count_update', {
-          userId: userId,
-          totalUnread: totalUnread
-        });
-      } else if (userType === 'admin') {
-        const [result] = await connection.query(
-          'SELECT SUM(admin_unread_count) as total_admin_unread FROM inquiry_conversations'
-        );
-        const totalAdminUnread = result[0].total_admin_unread || 0;
-
-        socket.emit('admin_unread_count_update', {
-          totalAdminUnread: totalAdminUnread
-        });
-      }
-
-      connection.release();
-    } catch (error) {
-      console.error('Error getting unread counts:', error);
-    }
-  });
-
-  socket.on('disconnect', () => {
-    console.log('User disconnected:', socket.id);
-  });
-});
-
-// ==================== ENHANCED API ENDPOINTS ====================
-
-// Mark messages as read with user type support
-app.put('/api/inquiries/:inquiryId/messages/read', async (req, res) => {
-  let connection;
-  try {
-    const { inquiryId } = req.params;
-    const { userId, userType } = req.body;
-
-    connection = await pool.getConnection();
-
-    // Get current inquiry
-    const [inquiries] = await connection.query(
-      'SELECT * FROM inquiry_conversations WHERE id = ?',
-      [inquiryId]
-    );
-
-    if (inquiries.length === 0) {
-      connection.release();
-      return res.status(404).json({
-        success: false,
-        message: 'Inquiry not found'
-      });
-    }
-
-    const inquiry = inquiries[0];
-    const currentMessages = JSON.parse(inquiry.messages || '[]');
-
-    // Mark messages as read based on user type
-    const updatedMessages = currentMessages.map(msg => {
-      if (userType === 'user' && msg.sender_type === 'admin') {
-        return { ...msg, is_read: true };
-      } else if (userType === 'admin' && msg.sender_type === 'user') {
-        return { ...msg, is_read: true };
-      }
-      return msg;
-    });
-
-    // Calculate new unread counts
-    let newUnreadCount = inquiry.unread_count || 0;
-    let newAdminUnreadCount = inquiry.admin_unread_count || 0;
-    let hasNewMessage = inquiry.has_new_message;
-
-    if (userType === 'user') {
-      newUnreadCount = 0;
-    } else if (userType === 'admin') {
-      newAdminUnreadCount = 0;
-    }
-
-    hasNewMessage = newUnreadCount > 0 || newAdminUnreadCount > 0;
-
-    // Update inquiry in database
-    await connection.query(
-      'UPDATE inquiry_conversations SET messages = ?, unread_count = ?, admin_unread_count = ?, has_new_message = ?, updated_at = NOW() WHERE id = ?',
-      [JSON.stringify(updatedMessages), newUnreadCount, newAdminUnreadCount, hasNewMessage, inquiryId]
-    );
-
-    connection.release();
-
-    // Emit real-time update
-    io.to(inquiryId).emit('messages_read', {
-      inquiryId: inquiryId,
-      userType: userType,
-      newUnreadCount: newUnreadCount,
-      newAdminUnreadCount: newAdminUnreadCount,
-      hasNewMessage: hasNewMessage
-    });
-
-    res.json({
-      success: true,
-      message: 'Messages marked as read',
-      newUnreadCount: newUnreadCount,
-      newAdminUnreadCount: newAdminUnreadCount,
-      hasNewMessage: hasNewMessage
-    });
-  } catch (error) {
-    console.error('Error marking messages as read:', error);
-    if (connection) connection.release();
-    res.status(500).json({
-      success: false,
-      message: 'Failed to mark messages as read: ' + error.message
-    });
-  }
-});
-
-// Removed duplicate '/api/user/unread-count' (kept a single implementation later)
-// Removed unused '/api/admin/unread-count'
-
-// ==================== ENHANCED SOCKET.IO WITH PERSISTENT UNREAD COUNT ====================
-
-const connectedUsers = new Map();
-
-io.on('connection', (socket) => {
-  console.log('User connected:', socket.id);
-
-  // User joins with their user ID
-  socket.on('user_join', (userId) => {
-    connectedUsers.set(socket.id, { userId, type: 'user' });
-    console.log(`User ${userId} connected with socket ${socket.id}`);
-  });
-
-  // Admin joins inquiry room
-  socket.on('join_inquiry', (inquiryId) => {
-    socket.join(inquiryId);
-    connectedUsers.set(socket.id, { inquiryId, type: 'admin' });
-    console.log(`Admin ${socket.id} joined room: ${inquiryId}`);
-  });
-
-  // User joins their personal room for notifications
-  socket.on('join_user_room', (userId) => {
-    socket.join(`user_${userId}`);
-    console.log(`User ${userId} joined personal notification room`);
-  });
-
-  // Handle new message with PERSISTENT UNREAD COUNT
-  socket.on('send_message', async (data) => {
-    try {
-      const { inquiryId, message, senderType, files = [], temporaryId } = data;
-
-      console.log('Received message via socket:', { inquiryId, message, senderType, temporaryId });
-
-      const connection = await pool.getConnection();
-
-      // Get current inquiry with unread_count
-      const [inquiries] = await connection.query(
-        'SELECT * FROM inquiry_conversations WHERE id = ?',
-        [inquiryId]
-      );
-
-      if (inquiries.length === 0) {
-        connection.release();
-        socket.emit('message_error', { error: 'Inquiry not found', temporaryId });
-        return;
-      }
-
-      const inquiry = inquiries[0];
-      const currentMessages = JSON.parse(inquiry.messages || '[]');
-
-      // Duplicate check: block identical content from same sender within 60s
-      const lastMsg = currentMessages[currentMessages.length - 1];
-      const isDup = lastMsg && lastMsg.sender_type === senderType &&
-        (String(lastMsg.message || '').trim() === String(message || '').trim()) &&
-        (Math.abs(new Date(lastMsg.timestamp).getTime() - Date.now()) < 60000);
-      if (isDup) {
-        connection.release();
-        socket.emit('message_error', { error: 'Duplicate message detected', temporaryId, duplicate: true });
-        return;
-      }
-
-      // Create new message
-      const newMessage = {
-        id: uuidv4(),
-        sender_type: senderType,
-        message: message,
-        files: files,
-        timestamp: new Date().toISOString(),
-        is_read: senderType === 'admin',
-        status: 'delivered'
-      };
-
-      // Add to messages array
-      currentMessages.push(newMessage);
-
-      // Calculate new unread count - CRITICAL: Only increment for admin messages
-      let newUnreadCount = inquiry.unread_count || 0;
-      if (senderType === 'admin') {
-        newUnreadCount += 1; // Increment unread count for new admin messages
-      }
-
-      console.log(`Unread count update - Before: ${inquiry.unread_count}, After: ${newUnreadCount}, Sender: ${senderType}`);
-
-      // Update inquiry in database with new unread count
-      await connection.query(
-        `UPDATE inquiry_conversations SET 
-          messages = ?, 
-          last_activity = NOW(),
-          updated_at = NOW(),
-          unread_count = ?,
-          status = CASE 
-            WHEN status = 'new' AND ? = 'admin' THEN 'processing'
-            WHEN status = 'new' AND ? = 'user' THEN 'pending'
-            ELSE status
-          END
-         WHERE id = ?`,
-        [JSON.stringify(currentMessages), newUnreadCount, senderType, senderType, inquiryId]
-      );
-
-      connection.release();
-
-      // Emit message to all clients in the room
-      io.to(inquiryId).emit('new_message', {
-        ...newMessage,
-        inquiryId: inquiryId,
-        temporaryId: temporaryId
-      });
-
-      // Send confirmation back to sender
-      socket.emit('message_sent', {
-        success: true,
-        message: newMessage,
-        temporaryId: temporaryId
-      });
-
-      // REAL-TIME NOTIFICATION: Notify user about new admin message
-      if (senderType === 'admin') {
-        // Emit to user's personal room
-        io.to(`user_${inquiry.user_id}`).emit('new_admin_message', {
-          type: 'new_message',
-          inquiryId: inquiryId,
-          message: message,
-          inquiryNumber: inquiry.inquiry_number,
-          productName: JSON.parse(inquiry.product_data).product_name,
-          unreadCount: newUnreadCount,
-          timestamp: new Date().toISOString()
-        });
-
-        // Also emit global notification for navbar with PERSISTENT count
-        io.to(`user_${inquiry.user_id}`).emit('unread_count_update', {
-          userId: inquiry.user_id,
-          totalUnread: newUnreadCount
-        });
-
-        console.log(`Notification sent to user ${inquiry.user_id} for new admin message, unread count: ${newUnreadCount}`);
-        try { await sendInquiryNotification(inquiry, message, 'admin'); } catch (e) { console.error('Inquiry email error:', e); }
-      }
-
-      console.log('Message saved and broadcasted:', newMessage.id);
-
-    } catch (error) {
-      console.error('Socket message error:', error);
-      socket.emit('message_error', {
-        error: 'Failed to send message',
-        temporaryId: data.temporaryId
-      });
-    }
-  });
-
-  // Handle message read status with PERSISTENT unread count update
-  socket.on('mark_messages_read', async (data) => {
-    try {
-      const { inquiryId, messageIds, userId } = data;
-      const connection = await pool.getConnection();
-
-      // Get current inquiry
-      const [inquiries] = await connection.query(
-        'SELECT messages, user_id, unread_count FROM inquiry_conversations WHERE id = ?',
-        [inquiryId]
-      );
-
-      if (inquiries.length > 0) {
-        const inquiry = inquiries[0];
-        const currentMessages = JSON.parse(inquiry.messages || '[]');
-
-        // Mark messages as read and update status
-        const updatedMessages = currentMessages.map(msg => {
-          if (messageIds.includes(msg.id) || (messageIds.length === 0 && msg.sender_type === 'admin')) {
-            return { ...msg, is_read: true, status: 'read' };
-          }
-          return msg;
-        });
-
-        // Calculate EXACT unread count - only unread admin messages
-        const newUnreadCount = updatedMessages.filter(msg =>
-          msg.sender_type === 'admin' && !msg.is_read
-        ).length;
-
-        console.log(`Marking messages read - Before: ${inquiry.unread_count}, After: ${newUnreadCount}`);
-
-        // Update in database with exact count
-        await connection.query(
-          'UPDATE inquiry_conversations SET messages = ?, unread_count = ?, updated_at = NOW() WHERE id = ?',
-          [JSON.stringify(updatedMessages), newUnreadCount, inquiryId]
-        );
-
-        connection.release();
-
-        // Notify all clients in the room
-        io.to(inquiryId).emit('messages_read', {
-          inquiryId: inquiryId,
-          messageIds: messageIds.length === 0 ?
-            currentMessages.filter(msg => msg.sender_type === 'admin').map(msg => msg.id) :
-            messageIds,
-          newUnreadCount: newUnreadCount
-        });
-
-        // Update navbar notification for user with PERSISTENT count
-        if (userId) {
-          // Get total unread count for user from database
-          const [userInquiries] = await connection.query(
-            'SELECT SUM(unread_count) as total_unread FROM inquiry_conversations WHERE user_id = ?',
-            [userId]
-          );
-
-          const totalUnread = userInquiries[0].total_unread || 0;
-
-          io.to(`user_${userId}`).emit('unread_count_update', {
-            userId: userId,
-            totalUnread: totalUnread
-          });
-
-          console.log(`Total unread count for user ${userId}: ${totalUnread}`);
-        }
-      }
-    } catch (error) {
-      console.error('Error marking messages as read:', error);
-    }
-  });
-
-  // Mark all messages as read for a user - PERSISTENT VERSION
-  socket.on('mark_all_messages_read', async (data) => {
-    try {
-      const { userId } = data;
-      const connection = await pool.getConnection();
-
-      // Get all user inquiries
-      const [inquiries] = await connection.query(
-        'SELECT * FROM inquiry_conversations WHERE user_id = ?',
-        [userId]
-      );
-
-      for (const inquiry of inquiries) {
-        const currentMessages = JSON.parse(inquiry.messages || '[]');
-        const updatedMessages = currentMessages.map(msg => ({
-          ...msg,
-          is_read: msg.sender_type === 'admin' ? true : msg.is_read
-        }));
-
-        // Set unread_count to 0 for this inquiry
-        await connection.query(
-          'UPDATE inquiry_conversations SET messages = ?, unread_count = 0, updated_at = NOW() WHERE id = ?',
-          [JSON.stringify(updatedMessages), inquiry.id]
-        );
-
-        // Emit to inquiry room that messages are read
-        io.to(inquiry.id).emit('messages_read', {
-          inquiryId: inquiry.id,
-          messageIds: currentMessages.filter(msg => msg.sender_type === 'admin').map(msg => msg.id),
-          newUnreadCount: 0
-        });
-      }
-
-      // Emit notification update for navbar
-      io.to(`user_${userId}`).emit('unread_count_update', {
-        userId: userId,
-        totalUnread: 0
-      });
-
-      connection.release();
-
-      console.log(`All messages marked as read for user ${userId}`);
-    } catch (error) {
-      console.error('Socket error marking all messages read:', error);
-    }
-  });
-
-  // Get real-time unread count when user connects - FROM DATABASE
-  socket.on('get_unread_count', async (data) => {
-    try {
-      const { userId } = data;
-      const connection = await pool.getConnection();
-
-      const [result] = await connection.query(
-        'SELECT SUM(unread_count) as total_unread FROM inquiry_conversations WHERE user_id = ?',
-        [userId]
-      );
-
-      const totalUnread = result[0].total_unread || 0;
-
-      connection.release();
-
-      // Send current unread count from database to user
-      socket.emit('unread_count_update', {
-        userId: userId,
-        totalUnread: totalUnread
-      });
-
-      console.log(`Initial unread count for user ${userId}: ${totalUnread}`);
-
-    } catch (error) {
-      console.error('Error getting unread count:', error);
-    }
-  });
-
-  socket.on('disconnect', () => {
-    console.log('User disconnected:', socket.id);
-    const userData = connectedUsers.get(socket.id);
-    if (userData) {
-      connectedUsers.delete(socket.id);
-    }
-  });
-});
-// ==================== ENHANCED TIME FORMATTING ====================
-const formatTimeForDisplay = (timestamp) => {
-  if (!timestamp) return 'Unknown';
-
-  try {
-    const now = new Date();
-    const time = new Date(timestamp);
-
-    // Validate the date
-    if (isNaN(time.getTime())) {
-      return 'Invalid date';
-    }
-
-    const diffMs = now - time;
-    const diffMins = Math.floor(diffMs / 60000);
-    const diffHours = Math.floor(diffMs / 3600000);
-    const diffDays = Math.floor(diffMs / 86400000);
-
-    if (diffMins < 1) return 'Just now';
-    if (diffMins < 60) return `${diffMins}m ago`;
-    if (diffHours < 24) return `${diffHours}h ago`;
-    if (diffDays < 7) return `${diffDays}d ago`;
-
-    // For older dates, show actual date and time
-    return time.toLocaleDateString('en-US', {
-      month: 'short',
-      day: 'numeric',
-      year: 'numeric',
-      hour: '2-digit',
-      minute: '2-digit'
-    });
-  } catch (error) {
-    console.error('Error formatting time:', error);
-    return 'Time error';
-  }
-};
-
-// ==================== ENHANCED SOCKET.IO WITH PROPER TIMESTAMPS ====================
-io.on('connection', (socket) => {
-  console.log('User connected:', socket.id);
-
-  // Handle new message with PROPER TIMESTAMP
-  socket.on('send_message', async (data) => {
-    try {
-      const { inquiryId, message, senderType, files = [], temporaryId } = data;
-
-      console.log('Received message via socket:', { inquiryId, message, senderType, temporaryId });
-
-      const connection = await pool.getConnection();
-
-      // Get current inquiry
-      const [inquiries] = await connection.query(
-        'SELECT * FROM inquiry_conversations WHERE id = ?',
-        [inquiryId]
-      );
-
-      if (inquiries.length === 0) {
-        connection.release();
-        socket.emit('message_error', { error: 'Inquiry not found', temporaryId });
-        return;
-      }
-
-      const inquiry = inquiries[0];
-      const currentMessages = JSON.parse(inquiry.messages || '[]');
-
-      // Duplicate check: block identical content from same sender within 60s
-      const lastMsg = currentMessages[currentMessages.length - 1];
-      const isDup = lastMsg && lastMsg.sender_type === senderType &&
-        (String(lastMsg.message || '').trim() === String(message || '').trim()) &&
-        (Math.abs(new Date(lastMsg.timestamp).getTime() - Date.now()) < 60000);
-      if (isDup) {
-        connection.release();
-        socket.emit('message_error', { error: 'Duplicate message detected', temporaryId, duplicate: true });
-        return;
-      }
-
-      // Create new message with PROPER TIMESTAMP
-      const newMessage = {
-        id: uuidv4(),
-        sender_type: senderType,
-        message: message,
-        files: files,
-        timestamp: new Date().toISOString(),
-        is_read: false,
-        status: 'delivered'
-      };
-
-      // Add to messages array
-      currentMessages.push(newMessage);
-
-      // Calculate new unread count
-      let newUnreadCount = inquiry.unread_count || 0;
-      if (senderType === 'admin') {
-        newUnreadCount += 1;
-      }
-
-      console.log(`Unread count update - Before: ${inquiry.unread_count}, After: ${newUnreadCount}, Sender: ${senderType}`);
-
-      // Update inquiry in database
-      await connection.query(
-        `UPDATE inquiry_conversations SET 
-          messages = ?, 
-          last_activity = NOW(),
-          updated_at = NOW(),
-          unread_count = ?,
-          status = CASE 
-            WHEN status = 'new' AND ? = 'admin' THEN 'processing'
-            WHEN status = 'new' AND ? = 'user' THEN 'pending'
-            ELSE status
-          END
-         WHERE id = ?`,
-        [JSON.stringify(currentMessages), newUnreadCount, senderType, senderType, inquiryId]
-      );
-
-      connection.release();
-
-      // Emit message to all clients in the room WITH PROPER TIMESTAMP
-      io.to(inquiryId).emit('new_message', {
-        ...newMessage,
-        inquiryId: inquiryId,
-        temporaryId: temporaryId,
-        formattedTime: formatTimeForDisplay(newMessage.timestamp) // ADD FORMATTED TIME
-      });
-
-      // Send confirmation back to sender
-      socket.emit('message_sent', {
-        success: true,
-        message: newMessage,
-        temporaryId: temporaryId
-      });
-
-      // REAL-TIME NOTIFICATION: Only show toast for admin messages
-      if (senderType === 'admin') {
-        // Emit to user's personal room
-        io.to(`user_${inquiry.user_id}`).emit('new_admin_message', {
-          type: 'new_message',
-          inquiryId: inquiryId,
-          message: message,
-          inquiryNumber: inquiry.inquiry_number,
-          productName: JSON.parse(inquiry.product_data).product_name,
-          unreadCount: newUnreadCount,
-          timestamp: new Date().toISOString(),
-          formattedTime: formatTimeForDisplay(new Date().toISOString())
-        });
-
-        // Also emit global notification for navbar
-        io.to(`user_${inquiry.user_id}`).emit('unread_count_update', {
-          userId: inquiry.user_id,
-          totalUnread: newUnreadCount
-        });
-
-        console.log(`Notification sent to user ${inquiry.user_id} for new admin message`);
-        try { await sendInquiryNotification(inquiry, message, 'admin'); } catch (e) { console.error('Inquiry email error:', e); }
-      }
-
-      console.log('Message saved and broadcasted:', newMessage.id);
-
-    } catch (error) {
-      console.error('Socket message error:', error);
-      socket.emit('message_error', {
-        error: 'Failed to send message',
-        temporaryId: data.temporaryId
-      });
-    }
-  });
-
-  // ... rest of your existing socket code
-});
-
-// ==================== MARK ALL MESSAGES READ ENDPOINT - PERSISTENT ====================
-app.put('/api/inquiries/mark-all-read', async (req, res) => {
-  let connection;
-  try {
-    const token = req.headers.authorization?.replace('Bearer ', '');
-    if (!token) {
-      return res.status(401).json({
-        success: false,
-        message: 'Authentication required'
-      });
-    }
-
-    const decoded = jwt.verify(token, JWT_SECRET);
-    const userId = decoded.userId;
-
-    connection = await pool.getConnection();
-
-    // Get all user inquiries
-    const [inquiries] = await connection.query(
-      'SELECT * FROM inquiry_conversations WHERE user_id = ?',
-      [userId]
-    );
-
-    // Mark all admin messages as read in each inquiry and set unread_count to 0
-    for (const inquiry of inquiries) {
-      const currentMessages = JSON.parse(inquiry.messages || '[]');
-      const updatedMessages = currentMessages.map(msg => ({
-        ...msg,
-        is_read: msg.sender_type === 'admin' ? true : msg.is_read
-      }));
-
-      await connection.query(
-        'UPDATE inquiry_conversations SET messages = ?, unread_count = 0, updated_at = NOW() WHERE id = ?',
-        [JSON.stringify(updatedMessages), inquiry.id]
-      );
-    }
-
-    connection.release();
-
-    // Emit socket event for real-time update
-    io.to(`user_${userId}`).emit('unread_count_update', {
-      userId: userId,
-      totalUnread: 0
-    });
-
-    res.json({
-      success: true,
-      message: 'All messages marked as read'
-    });
-  } catch (error) {
-    console.error('Error marking all messages as read:', error);
-    if (connection) connection.release();
-    res.status(500).json({
-      success: false,
-      message: 'Failed to mark messages as read'
-    });
-  }
-});
-
-// ==================== GET USER'S UNREAD COUNT ENDPOINT - FROM DATABASE ====================
-app.get('/api/user/unread-count', async (req, res) => {
-  let connection;
-  try {
-    const token = req.headers.authorization?.replace('Bearer ', '');
-    if (!token) {
-      return res.status(401).json({
-        success: false,
-        message: 'Authentication required'
-      });
-    }
-
-    const decoded = jwt.verify(token, JWT_SECRET);
-    const userId = decoded.userId;
-
-    connection = await pool.getConnection();
-
-    const [result] = await connection.query(
-      'SELECT SUM(unread_count) as total_unread FROM inquiry_conversations WHERE user_id = ?',
-      [userId]
-    );
-
-    connection.release();
-
-    const totalUnread = result[0].total_unread || 0;
-
-    res.json({
-      success: true,
-      totalUnread: totalUnread
-    });
-  } catch (error) {
-    console.error('Error getting unread count:', error);
-    if (connection) connection.release();
-    res.status(500).json({
-      success: false,
-      message: 'Failed to get unread count'
-    });
-  }
-});
-
-// ==================== ENHANCED INQUIRY SYSTEM WITH PERSISTENT UNREAD COUNT ====================
-
-// Create or get inquiry - INITIALIZE unread_count to 0
-app.post('/api/inquiries', async (req, res) => {
-  let connection;
-  try {
-    const { userId, product, customerInfo } = req.body;
-
-    if (!userId || !product || !customerInfo) {
-      return res.status(400).json({
-        success: false,
-        message: 'Missing required fields'
-      });
-    }
-
-    // NEW: Check for initial message to prevent empty inquiry creation
-    const { initialMessage } = req.body;
-
-    connection = await pool.getConnection();
-
-    // Check if inquiry already exists for this user-product combination
-    const [existingInquiries] = await connection.query(
-      'SELECT * FROM inquiry_conversations WHERE user_id = ? AND product_id = ?',
-      [userId, product.id]
-    );
-
-    let inquiry;
-
-    if (existingInquiries.length > 0) {
-      // Existing inquiry found - use the existing one
-      inquiry = existingInquiries[0];
-
-      // Update inquiry timestamp but keep unread_count
-      await connection.query(
-        'UPDATE inquiry_conversations SET last_activity = NOW(), updated_at = NOW() WHERE id = ?',
-        [inquiry.id]
-      );
-
-      console.log('Existing inquiry found:', inquiry.id, 'unread_count:', inquiry.unread_count);
-    } else {
-      // If creating NEW inquiry, REQUIRE an initial message
-      if (!initialMessage || !initialMessage.trim()) {
-        connection.release();
-        // If no message, we return success: false but with a specific code or just don't create it.
-        // However, the frontend expects a success if it wants to just "check".
-        // But "check" should be done via GET /api/inquiries/user/... or similar.
-        // This POST is for CREATION/RETRIEVAL.
-        // If we strictly want to prevent empty creation, we fail here.
-        return res.status(400).json({
-          success: false,
-          message: 'Initial message required for new inquiry'
-        });
-      }
-
-      const inquiryId = generateInquiryId(userId, product.id);
-      const inquiryNumber = generateInquiryNumber();
-
-      // Prepare initial messages array
-      const initialMessages = [{
-        id: uuidv4(),
-        sender_type: 'user',
-        message: initialMessage,
-        files: [],
-        timestamp: new Date().toISOString(),
-        is_read: true, // User's own message is read
-        status: 'sent'
-      }];
-
-      // Create new inquiry with unread_count = 0 (or 1? No, user sent it, admin hasn't read it? 
-      // The schema says unread_count. Is it for User or Admin?
-      // Usually unread_count in this app seems to be for User (based on GET /api/user/unread-count).
-      // So if User sends message, unread_count for User is 0.
-      // Admin unread count is tracked differently or derived?
-      // Wait, line 2610: "if (senderType === 'admin') newUnreadCount += 1".
-      // So unread_count is "Unread by User".
-      // So creating new inquiry (by User), unread_count = 0.
-
-      await connection.query(
-        `INSERT INTO inquiry_conversations (
-          id, user_id, product_id, inquiry_number, 
-          customer_name, customer_email, customer_phone, customer_country,
-          product_data, messages, status, created_at, updated_at, last_activity, unread_count
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NOW(), NOW(), NOW(), ?)`,
-        [
-          inquiryId,
-          userId,
-          product.id,
-          inquiryNumber,
-          customerInfo.name,
-          customerInfo.email,
-          customerInfo.phone,
-          customerInfo.country,
-          JSON.stringify({
-            ...product,
-            selectedSize: product.selectedSize || 'Customizable',
-            quantity: product.quantity || 1
-          }),
-          JSON.stringify(initialMessages), // Initialize with first message
-          'new',
-          0 // Initial unread_count = 0
-        ]
-      );
-
-      const [newInquiries] = await connection.query(
-        'SELECT * FROM inquiry_conversations WHERE id = ?',
-        [inquiryId]
-      );
-
-      inquiry = newInquiries[0];
-      console.log('New inquiry created:', inquiryId, 'unread_count: 0');
-
-      // Notify admin about new inquiry via Socket.IO
-      io.emit('admin_notification', {
-        type: 'new_inquiry',
-        inquiryId: inquiryId,
-        message: 'New inquiry received',
-        customerName: customerInfo.name,
-        productName: product.name
-      });
-
-      // ALSO Emit specific event that AdminInquiry.jsx listens for
-      io.emit('admin_new_inquiry', {
-        inquiryId: inquiryId,
-        customerName: customerInfo.name,
-        productName: product.name,
-        timestamp: new Date().toISOString()
-      });
-
-      // Send email notification for new inquiry
-      try {
-        await sendInquiryNotification(inquiry, initialMessage, 'user');
-      } catch (emailError) {
-        console.error('Failed to send new inquiry email:', emailError);
-      }
-    }
-
-    // Parse the messages
-    const messages = JSON.parse(inquiry.messages || '[]');
-
-    connection.release();
-
-    res.json({
-      success: true,
-      inquiry: {
-        ...inquiry,
-        product_data: JSON.parse(inquiry.product_data),
-        messages: messages,
-        price_data: inquiry.price_data ? JSON.parse(inquiry.price_data) : null
-      },
-      isNewInquiry: existingInquiries.length === 0
-    });
-  } catch (error) {
-    console.error('Error managing inquiry:', error);
-    if (connection) connection.release();
-    res.status(500).json({
-      success: false,
-      message: 'Failed to manage inquiry: ' + error.message
-    });
-  }
-});
-
-// Get user's inquiries - RETURN PERSISTENT unread_count
-app.get('/api/inquiries/user/:userId', async (req, res) => {
-  let connection;
-  try {
-    const { userId } = req.params;
-
-    connection = await pool.getConnection();
-
-    const [inquiries] = await connection.query(
-      'SELECT * FROM inquiry_conversations WHERE user_id = ? ORDER BY last_activity DESC',
-      [userId]
-    );
-
-    const parsedInquiries = inquiries.map(inquiry => ({
-      ...inquiry,
-      product_data: JSON.parse(inquiry.product_data),
-      messages: JSON.parse(inquiry.messages || '[]'),
-      price_data: inquiry.price_data ? JSON.parse(inquiry.price_data) : null
-    }));
-
-    connection.release();
-
-    res.json({
-      success: true,
-      inquiries: parsedInquiries
-    });
-  } catch (error) {
-    console.error('Error fetching user inquiries:', error);
-    if (connection) connection.release();
-    res.status(500).json({
-      success: false,
-      message: 'Failed to fetch user inquiries: ' + error.message
-    });
-  }
-});
-
-// Get specific inquiry with real-time support
-app.get('/api/inquiries/:inquiryId', async (req, res) => {
-  let connection;
-  try {
-    const { inquiryId } = req.params;
-
-    connection = await pool.getConnection();
-
-    const [inquiries] = await connection.query(
-      'SELECT * FROM inquiry_conversations WHERE id = ?',
-      [inquiryId]
-    );
-
-    if (inquiries.length === 0) {
-      connection.release();
-      return res.status(404).json({
-        success: false,
-        message: 'Inquiry not found'
-      });
-    }
-
-    const inquiry = inquiries[0];
-    const parsedInquiry = {
-      ...inquiry,
-      product_data: JSON.parse(inquiry.product_data),
-      messages: JSON.parse(inquiry.messages || '[]'),
-      price_data: inquiry.price_data ? JSON.parse(inquiry.price_data) : null
-    };
-
-    connection.release();
-
-    res.json({
-      success: true,
-      inquiry: parsedInquiry
-    });
-  } catch (error) {
-    console.error('Error fetching inquiry details:', error);
-    if (connection) connection.release();
-    res.status(500).json({
-      success: false,
-      message: 'Failed to fetch inquiry details: ' + error.message
-    });
-  }
-});
-
-// Get all inquiries for admin - IMPROVED WITH REAL-TIME SUPPORT
-app.get('/api/inquiries', async (req, res) => {
-  let connection;
-  try {
-    connection = await pool.getConnection();
-
-    const [inquiries] = await connection.query(
-      'SELECT * FROM inquiry_conversations ORDER BY last_activity DESC'
-    );
-
-    const parsedInquiries = inquiries.map(inquiry => {
-      const messages = JSON.parse(inquiry.messages || '[]');
-      return {
-        ...inquiry,
-        product_data: JSON.parse(inquiry.product_data),
-        messages: messages,
-        price_data: inquiry.price_data ? JSON.parse(inquiry.price_data) : null
-      };
-    });
-
-    connection.release();
-
-    res.json(parsedInquiries);
-  } catch (error) {
-    console.error('Error fetching inquiries:', error);
-    if (connection) connection.release();
-    res.status(500).json({
-      success: false,
-      message: 'Failed to fetch inquiries: ' + error.message
-    });
-  }
-});
-
-// Send message to inquiry - WITH PERSISTENT UNREAD COUNT
-app.post('/api/inquiries/:inquiryId/messages', async (req, res) => {
-  let connection;
-  try {
-    const { inquiryId } = req.params;
-    const { message, senderType, files = [] } = req.body;
-
-    if ((!message || !message.trim()) && files.length === 0) {
-      return res.status(400).json({
-        success: false,
-        message: 'Message or files are required'
-      });
-    }
-
-    connection = await pool.getConnection();
-
-    // Get current inquiry with unread_count
-    const [inquiries] = await connection.query(
-      'SELECT * FROM inquiry_conversations WHERE id = ?',
-      [inquiryId]
-    );
-
-    if (inquiries.length === 0) {
-      connection.release();
-      return res.status(404).json({
-        success: false,
-        message: 'Inquiry not found'
-      });
-    }
-
-    const inquiry = inquiries[0];
-    const currentMessages = JSON.parse(inquiry.messages || '[]');
-
-    // Create new message
-    const newMessage = {
-      id: uuidv4(),
-      sender_type: senderType,
-      message: (message || '').trim(),
-      files: files,
-      timestamp: new Date().toISOString(),
-      is_read: senderType === 'admin'
-    };
-
-    // Add to messages array
-    currentMessages.push(newMessage);
-
-    // Calculate new unread count - ONLY increment for admin messages
-    let newUnreadCount = inquiry.unread_count || 0;
-    if (senderType === 'admin') {
-      newUnreadCount += 1;
-    }
-
-    console.log(`API Message - Before: ${inquiry.unread_count}, After: ${newUnreadCount}, Sender: ${senderType}`);
-
-    // Determine new status
-    let newStatus = inquiry.status;
-    if (senderType === 'admin' && inquiry.status === 'new') {
-      newStatus = 'processing';
-    } else if (senderType === 'user' && inquiry.status === 'new') {
-      newStatus = 'pending';
-    }
-
-    // Update inquiry in database with PERSISTENT unread_count
-    await connection.query(
-      `UPDATE inquiry_conversations SET 
-        messages = ?, 
-        status = ?,
-        last_activity = NOW(),
-        updated_at = NOW(),
-        unread_count = ?
-       WHERE id = ?`,
-      [JSON.stringify(currentMessages), newStatus, newUnreadCount, inquiryId]
-    );
-
-    connection.release();
-
-    // Emit real-time message to all connected clients
-    io.to(inquiryId).emit('new_message', {
-      ...newMessage,
-      inquiryId: inquiryId
-    });
-
-    // REAL-TIME NOTIFICATION: Notify user about new admin message
-    if (senderType === 'admin') {
-      // Emit to user's personal room
-      io.to(`user_${inquiry.user_id}`).emit('new_admin_message', {
-        type: 'new_message',
-        inquiryId: inquiryId,
-        message: message,
-        inquiryNumber: inquiry.inquiry_number,
-        productName: JSON.parse(inquiry.product_data).product_name,
-        unreadCount: newUnreadCount,
-        timestamp: new Date().toISOString()
-      });
-
-      // Also emit global notification for navbar with PERSISTENT count
-      io.to(`user_${inquiry.user_id}`).emit('unread_count_update', {
-        userId: inquiry.user_id,
-        totalUnread: newUnreadCount
-      });
-    }
-
-    // Notify admin about new user message
-    if (senderType === 'user') {
-      io.emit('admin_notification', {
-        type: 'new_message',
-        inquiryId: inquiryId,
-        message: 'New message from customer',
-        customerName: inquiry.customer_name
-      });
-    }
-
-    // Send email notification
-    try {
-      await sendInquiryNotification(inquiry, message, senderType);
-    } catch (emailError) {
-      console.error('Failed to send inquiry notification email:', emailError);
-    }
-
-    res.json({
-      success: true,
-      message: 'Message sent successfully',
-      messageData: newMessage,
-      status: newStatus,
-      unreadCount: newUnreadCount
-    });
-  } catch (error) {
-    console.error('Error sending message:', error);
-    if (connection) connection.release();
-    res.status(500).json({
-      success: false,
-      message: 'Failed to send message: ' + error.message
-    });
-  }
-});
-
-// Mark messages as read - WITH PERSISTENT UNREAD COUNT
-app.put('/api/inquiries/:inquiryId/messages/read', async (req, res) => {
-  let connection;
-  try {
-    const { inquiryId } = req.params;
-    const { messageIds, userId } = req.body;
-
-    connection = await pool.getConnection();
-
-    // Get current inquiry
-    const [inquiries] = await connection.query(
-      'SELECT * FROM inquiry_conversations WHERE id = ?',
-      [inquiryId]
-    );
-
-    if (inquiries.length === 0) {
-      connection.release();
-      return res.status(404).json({
-        success: false,
-        message: 'Inquiry not found'
-      });
-    }
-
-    const inquiry = inquiries[0];
-    const currentMessages = JSON.parse(inquiry.messages || '[]');
-
-    // Mark messages as read
-    const updatedMessages = currentMessages.map(msg => {
-      if (messageIds && messageIds.includes(msg.id)) {
-        return { ...msg, is_read: true };
-      } else if (!messageIds && msg.sender_type === 'admin') {
-        return { ...msg, is_read: true };
-      }
-      return msg;
-    });
-
-    // Calculate EXACT new unread count - only unread admin messages
-    const newUnreadCount = updatedMessages.filter(msg =>
-      msg.sender_type === 'admin' && !msg.is_read
-    ).length;
-
-    console.log(`API Mark Read - Before: ${inquiry.unread_count}, After: ${newUnreadCount}`);
-
-    // Update inquiry in database with exact count
-    await connection.query(
-      'UPDATE inquiry_conversations SET messages = ?, unread_count = ?, updated_at = NOW() WHERE id = ?',
-      [JSON.stringify(updatedMessages), newUnreadCount, inquiryId]
-    );
-
-    connection.release();
-
-    // Emit real-time update
-    io.to(inquiryId).emit('messages_read', {
-      inquiryId: inquiryId,
-      messageIds: messageIds || currentMessages.filter(msg => msg.sender_type === 'admin').map(msg => msg.id),
-      newUnreadCount: newUnreadCount
-    });
-
-    // Update navbar notification for user if userId provided
-    if (userId) {
-      // Get total unread count for user from database
-      const [userInquiries] = await connection.query(
-        'SELECT SUM(unread_count) as total_unread FROM inquiry_conversations WHERE user_id = ?',
-        [userId]
-      );
-
-      const totalUnread = userInquiries[0].total_unread || 0;
-
-      io.to(`user_${userId}`).emit('unread_count_update', {
-        userId: userId,
-        totalUnread: totalUnread
-      });
-    }
-
-    res.json({
-      success: true,
-      message: 'Messages marked as read',
-      newUnreadCount: newUnreadCount
-    });
-  } catch (error) {
-    console.error('Error marking messages as read:', error);
-    if (connection) connection.release();
-    res.status(500).json({
-      success: false,
-      message: 'Failed to mark messages as read: ' + error.message
-    });
-  }
-});
-
-// Update inquiry status
-app.put('/api/inquiries/:inquiryId/status', async (req, res) => {
-  let connection;
-  try {
-    const { inquiryId } = req.params;
-    const { status } = req.body;
-
-    if (!status) {
-      return res.status(400).json({
-        success: false,
-        message: 'Status is required'
-      });
-    }
-
-    connection = await pool.getConnection();
-
-    // Debug: log customization_mode for incoming update
-    console.log('UPDATE product - customization_mode:', req.body.customization_mode);
-    const [result] = await connection.query(
-      'UPDATE inquiry_conversations SET status = ?, updated_at = NOW() WHERE id = ?',
-      [status, inquiryId]
-    );
-
-    // Emit status update via Socket.IO
-    io.to(inquiryId).emit('inquiry_status_updated', {
-      inquiryId: inquiryId,
-      status: status,
-      updated_at: new Date().toISOString()
-    });
-
-    connection.release();
-
-    if (result.affectedRows === 0) {
-      return res.status(404).json({
-        success: false,
-        message: 'Inquiry not found'
-      });
-    }
-
-    res.json({
-      success: true,
-      message: 'Status updated successfully'
-    });
-  } catch (error) {
-    console.error('Error updating inquiry status:', error);
-    if (connection) connection.release();
-    res.status(500).json({
-      success: false,
-      message: 'Failed to update status: ' + error.message
-    });
-  }
-});
-
-// Activate checkout for inquiry
-app.put('/api/inquiries/:inquiryId/activate-checkout', async (req, res) => {
-  let connection;
-  try {
-    const { inquiryId } = req.params;
-    const { prices, status = 'completed' } = req.body;
-
-    if (!prices || Object.keys(prices).length === 0) {
-      return res.status(400).json({
-        success: false,
-        message: 'Price data is required'
-      });
-    }
-
-    connection = await pool.getConnection();
-
-    const [result] = await connection.query(
-      'UPDATE inquiry_conversations SET price_data = ?, status = ?, is_checkout_active = TRUE, updated_at = NOW() WHERE id = ?',
-      [JSON.stringify(prices), status, inquiryId]
-    );
-
-    // Emit checkout activation via Socket.IO
-    io.to(inquiryId).emit('checkout_activated', {
-      inquiryId: inquiryId,
-      prices: prices,
-      status: status
-    });
-
-    connection.release();
-
-    if (result.affectedRows === 0) {
-      return res.status(404).json({
-        success: false,
-        message: 'Inquiry not found'
-      });
-    }
-
-    res.json({
-      success: true,
-      message: 'Checkout activated successfully',
-      status: status
-    });
-  } catch (error) {
-    console.error('Error activating checkout:', error);
-    if (connection) connection.release();
-    res.status(500).json({
-      success: false,
-      message: 'Failed to activate checkout: ' + error.message
-    });
-  }
-});
-
-// File upload for inquiry attachments
-app.post('/api/inquiries/:inquiryId/upload', async (req, res) => {
-  let connection;
-  try {
-    if (!req.files || Object.keys(req.files).length === 0) {
-      return res.status(400).json({
-        success: false,
-        message: 'No files were uploaded.'
-      });
-    }
-
-    const { inquiryId } = req.params;
-    const files = Array.isArray(req.files.files) ? req.files.files : [req.files.files];
-    const uploadResults = [];
-
-    // Validate inquiry exists
-    connection = await pool.getConnection();
-    const [inquiries] = await connection.query(
-      'SELECT id, user_id FROM inquiry_conversations WHERE id = ?',
-      [inquiryId]
-    );
-
-    if (inquiries.length === 0) {
-      connection.release();
-      return res.status(404).json({
-        success: false,
-        message: 'Inquiry not found'
-      });
-    }
-
-    const toSlug = (s) => String(s || '').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '');
-    let inquiryFolder = `yokebud craft/inquiries/${inquiryId}`;
-    try {
-      const uid = inquiries[0] && inquiries[0].user_id;
-      if (uid) {
-        const [userRows] = await connection.query('SELECT first_name, last_name FROM user_profiles WHERE user_id = ? LIMIT 1', [uid]);
-        let name = `user-${uid}`;
-        if (userRows.length > 0) {
-          const fn = userRows[0].first_name || '';
-          const ln = userRows[0].last_name || '';
-          const full = `${fn} ${ln}`.trim();
-          name = full || name;
-        }
-        const userSlug = toSlug(name);
-        inquiryFolder = `yokebud craft/users/${userSlug}/inquiries/${inquiryId}`;
-      }
-    } catch (_) { }
-
-    // Upload each file to Cloudinary
-    for (const file of files) {
-      const allowedTypes = [
-        'image/jpeg', 'image/png', 'image/webp', 'image/gif',
-        'application/pdf',
-        'text/plain',
-        'application/msword',
-        'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
-        'application/vnd.ms-excel',
-        'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
-        'application/zip',
-        'application/vnd.rar'
-      ];
-
-      if (!allowedTypes.includes(file.mimetype)) {
-        connection.release();
-        return res.status(400).json({
-          success: false,
-          message: 'Invalid file type. Only images, PDF, documents, and archives are allowed.'
-        });
-      }
-
-      try {
-        const result = await new Promise((resolve, reject) => {
-          const uploadStream = cloudinary.uploader.upload_stream(
-            {
-              folder: inquiryFolder,
-              public_id: `file_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`,
-              resource_type: 'auto'
-            },
-            (error, result) => {
-              if (error) {
-                console.error('Cloudinary upload error:', error);
-                reject(error);
-              } else {
-                resolve(result);
-              }
-            }
-          );
-          uploadStream.end(file.data);
-        });
-
-        uploadResults.push({
-          url: result.secure_url,
-          public_id: result.public_id,
-          name: file.name,
-          type: file.mimetype,
-          size: file.size
-        });
-      } catch (uploadError) {
-        console.error('File upload failed:', uploadError);
-        continue;
-      }
-    }
-
-    connection.release();
-
-    res.json({
-      success: true,
-      message: `${uploadResults.length} file(s) uploaded successfully`,
-      files: uploadResults
-    });
-  } catch (error) {
-    console.error('Upload endpoint error:', error);
-    if (connection) connection.release();
-    res.status(500).json({
-      success: false,
-      message: 'Failed to upload files',
-      error: error.message
-    });
-  }
-});
-
-// ==================== HEALTH CHECK ENDPOINT ====================
-app.get('/health', async (req, res) => {
-  try {
-    const connection = await pool.getConnection();
-    await connection.query('SELECT 1');
-    connection.release();
-
-    res.status(200).json({
-      status: 'OK',
-      timestamp: new Date().toISOString(),
-      uptime: process.uptime()
-    });
-  } catch (error) {
-    res.status(500).json({
-      status: 'Error',
-      message: 'Database connection failed',
-      error: error.message
-    });
-  }
-});
-
-// Email template preview
-app.get('/debug/email-preview', (req, res) => {
-  const sampleContent = `<div style="color:${EMAIL_THEME.text};">
-    <h2 style="margin:0 0 12px 0;color:${EMAIL_THEME.text};">Sample Notification</h2>
-    <p style="margin:0;color:${EMAIL_THEME.textLight};line-height:1.7;">This is a sample preview for the current email template without logo.</p>
-  </div>`;
-  const html = renderThemedEmail({
-    title: 'Yokebud craft',
-    subtitle: 'Template Preview',
-    contentHtml: sampleContent,
-    primaryCtaText: 'Visit Website',
-    primaryCtaUrl: process.env.CLIENT_URL || 'https://www.yokebud.fi'
-  });
-  res.header('Content-Type', 'text/html');
-  res.send(html);
-});
-
-// ==================== ENHANCED USER AUTHENTICATION & PROFILE ====================
-
-// Generate OTP with 1 minute expiry
-const generateOTP = () => {
-  return Math.floor(100000 + Math.random() * 900000).toString();
-};
-
-// Send OTP email for enhanced authentication
-const sendEnhancedOTPEmail = async (email, otp, type = 'registration') => {
-  return await sendOTPEmail(email, otp, type);
-};
-
-// User Registration - Send OTP
-app.post('/api/user/register/send-otp', async (req, res) => {
-  let connection;
-  try {
-    const { email } = req.body;
-
-    console.log('Registration OTP request for email:', email);
-
-    if (!email) {
-      return res.status(400).json({
-        success: false,
-        message: 'Email is required'
-      });
-    }
-
-    // Validate email format
-    const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
-    if (!emailRegex.test(email)) {
-      return res.status(400).json({
-        success: false,
-        message: 'Invalid email format'
-      });
-    }
-
-    connection = await pool.getConnection();
-
-    // Check if email already exists
-    const [existingUsers] = await connection.query(
-      'SELECT user_id FROM user_credentials WHERE email = ? AND is_active = TRUE',
-      [email]
-    );
-
-    if (existingUsers.length > 0) {
-      connection.release();
-      return res.status(400).json({
-        success: false,
-        message: 'Email already registered'
-      });
-    }
-
-    // Generate and save OTP with 1 minute expiry
-    const otp = generateOTP();
-    const expiresAt = new Date(Date.now() + 1 * 60 * 1000); // 1 minute
-
-    console.log('Generated registration OTP:', otp, 'Expires at:', expiresAt);
-
-    // Delete any existing OTPs for this email
-    await connection.query(
-      'DELETE FROM user_otps WHERE email = ? AND otp_type = ?',
-      [email, 'registration']
-    );
-
-    // Insert new OTP
-    await connection.query(
-      'INSERT INTO user_otps (email, otp_code, otp_type, expires_at, attempt_count) VALUES (?, ?, ?, ?, ?)',
-      [email, otp, 'registration', expiresAt, 0]
-    );
-
-    connection.release();
-
-    // Send OTP email
-    const emailSent = await sendEnhancedOTPEmail(email, otp, 'registration');
-
-    if (!emailSent) {
-      throw new Error('Failed to send OTP email');
-    }
-
-    console.log('Registration OTP sent successfully to:', email);
-
-    res.json({
-      success: true,
-      message: 'OTP sent successfully'
-    });
-  } catch (error) {
-    console.error('Send OTP error:', error);
-    if (connection) connection.release();
-    res.status(500).json({
-      success: false,
-      message: 'Failed to send OTP: ' + error.message
-    });
-  }
-});
-
-// Verify OTP for Registration and create user
-app.post('/api/user/register/verify-otp', async (req, res) => {
-  let connection;
-  try {
-    const { email, otp, userData } = req.body;
-
-    console.log('Registration OTP verification request:', { email, otp, userData });
-
-    if (!email || !otp) {
-      return res.status(400).json({
-        success: false,
-        message: 'Email and OTP are required'
-      });
-    }
-
-    connection = await pool.getConnection();
-
-    // Verify OTP with attempt count check
-    const [otps] = await connection.query(
-      `SELECT * FROM user_otps 
-       WHERE email = ? 
-       AND otp_code = ? 
-       AND otp_type = ? 
-       AND is_used = 0 
-       AND expires_at > NOW()
-       AND attempt_count < 5`,
-      [email, otp, 'registration']
-    );
-
-    console.log('Found registration OTPs:', otps);
-
-    if (otps.length === 0) {
-      // Check why OTP is invalid
-      const [expiredOtps] = await connection.query(
-        `SELECT * FROM user_otps 
-         WHERE email = ? AND otp_code = ? AND otp_type = ?`,
-        [email, otp, 'registration']
-      );
-
-      if (expiredOtps.length > 0) {
-        if (expiredOtps[0].is_used) {
-          console.log('Registration OTP already used');
-          connection.release();
-          return res.status(400).json({
-            success: false,
-            message: 'OTP has already been used'
-          });
-        } else if (expiredOtps[0].attempt_count >= 5) {
-          console.log('Registration OTP exceeded max attempts');
-          connection.release();
-          return res.status(400).json({
-            success: false,
-            message: 'OTP has been blocked due to too many failed attempts. Please request a new OTP.'
-          });
-        } else {
-          console.log('Registration OTP expired at:', expiredOtps[0].expires_at);
-          connection.release();
-          return res.status(400).json({
-            success: false,
-            message: 'OTP has expired'
-          });
-        }
-      } else {
-        // Increment attempt count for invalid OTP
-        const [invalidOtps] = await connection.query(
-          `SELECT * FROM user_otps 
-           WHERE email = ? 
-           AND otp_type = ? 
-           AND is_used = 0 
-           AND expires_at > NOW()`,
-          [email, 'registration']
-        );
-
-        if (invalidOtps.length > 0) {
-          await connection.query(
-            'UPDATE user_otps SET attempt_count = attempt_count + 1 WHERE id = ?',
-            [invalidOtps[0].id]
-          );
-        }
-
-        console.log('No valid registration OTP found for this email and code');
-        connection.release();
-        return res.status(400).json({
-          success: false,
-          message: 'Invalid OTP code'
-        });
-      }
-    }
-
-    const otpData = otps[0];
-
-    // Generate user ID
-    const userId = `user_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`;
-
-    // Start transaction
-    await connection.beginTransaction();
-
-    try {
-      // Check if user already exists (double check)
-      const [existingUsers] = await connection.query(
-        'SELECT user_id FROM user_credentials WHERE email = ? AND is_active = TRUE',
-        [email]
-      );
-
-      if (existingUsers.length > 0) {
-        await connection.rollback();
-        connection.release();
-        return res.status(400).json({
-          success: false,
-          message: 'Email already registered'
-        });
-      }
-
-      // Create user credentials without password
-      await connection.query(
-        'INSERT INTO user_credentials (user_id, email, is_verified, created_at, updated_at) VALUES (?, ?, ?, NOW(), NOW())',
-        [userId, email, true]
-      );
-
-      // Create user profile with provided data
-      await connection.query(
-        `INSERT INTO user_profiles (
-          user_id, first_name, last_name, phone,
-          house_number, apartment, landmark,
-          address, city, state, zip_code, country, date_of_birth, gender,
-          created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NOW(), NOW())`,
-        [
-          userId,
-          userData?.firstName || userData?.first_name || '',
-          userData?.lastName || userData?.last_name || '',
-          userData?.phone || '',
-          userData?.house_number || '',
-          userData?.apartment || '',
-          userData?.landmark || '',
-          userData?.address || '',
-          userData?.city || '',
-          userData?.state || '',
-          userData?.zipCode || userData?.zip_code || '',
-          userData?.country || '',
-          userData?.dateOfBirth || userData?.date_of_birth || null,
-          userData?.gender || ''
-        ]
-      );
-
-      // Mark OTP as used
-      await connection.query(
-        'UPDATE user_otps SET is_used = 1 WHERE id = ?',
-        [otpData.id]
-      );
-
-      await connection.commit();
-
-      // Get complete user data
-      const [userDataResult] = await connection.query(
-        `SELECT uc.user_id, uc.email, uc.firebase_uid, 
-                up.first_name, up.last_name, up.phone,
-                up.house_number, up.apartment, up.landmark,
-                up.address, up.city, up.state, up.zip_code, up.country
-       FROM user_credentials uc 
-       LEFT JOIN user_profiles up ON uc.user_id = up.user_id 
-       WHERE uc.user_id = ? AND uc.is_active = TRUE`,
-        [userId]
-      );
-
-      connection.release();
-
-      if (userDataResult.length === 0) {
-        return res.status(404).json({
-          success: false,
-          message: 'User not found after creation'
-        });
-      }
-
-      const user = userDataResult[0];
-
-      // Check if profile needs completion
-      const needsProfileCompletion = !user.first_name || !user.last_name || !user.phone;
-
-      console.log('New user profile completion status:', {
-        first_name: user.first_name,
-        last_name: user.last_name,
-        phone: user.phone,
-        needsCompletion: needsProfileCompletion
-      });
-
-      // Generate JWT token using the function
-      const token = generateToken(userId);
-
-      try {
-        await sendAccountWelcomeEmail(email, user.first_name);
-      } catch (emailError) {
-        console.error('Failed to send account welcome email:', emailError);
-      }
-
-      console.log('Registration completed successfully for user:', email, 'User ID:', userId);
-
-      res.json({
-        success: true,
-        message: 'Registration successful',
-        token,
-        user: user,
-        isNewUser: true,
-        needsProfileCompletion
-      });
-
-    } catch (transactionError) {
-      await connection.rollback();
-      throw transactionError;
-    }
-
-  } catch (error) {
-    console.error('Registration OTP verification error:', error);
-    if (connection) {
-      await connection.rollback();
-      connection.release();
-    }
-    res.status(500).json({
-      success: false,
-      message: 'Registration failed: ' + error.message
-    });
-  }
-});
-
-// Send Login OTP
-app.post('/api/user/login/send-otp', async (req, res) => {
-  let connection;
-  try {
-    const { email } = req.body;
-
-    console.log('Login OTP request for email:', email);
-
-    if (!email) {
-      return res.status(400).json({
-        success: false,
-        message: 'Email is required'
-      });
-    }
-
-    // Validate email format
-    const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
-    if (!emailRegex.test(email)) {
-      return res.status(400).json({
-        success: false,
-        message: 'Invalid email format'
-      });
-    }
-
-    connection = await pool.getConnection();
-
-    // Check if user exists
-    const [users] = await connection.query(
-      'SELECT user_id FROM user_credentials WHERE email = ? AND is_active = TRUE',
-      [email]
-    );
-
-    if (users.length === 0) {
-      connection.release();
-      return res.status(404).json({
-        success: false,
-        message: 'Email not registered'
-      });
-    }
-
-    // Generate and save OTP with 1 minute expiry
-    const otp = generateOTP();
-    const expiresAt = new Date(Date.now() + 1 * 60 * 1000); // 1 minute
-
-    console.log('Generated login OTP:', otp, 'Expires at:', expiresAt);
-
-    // Delete any existing OTPs for this email
-    await connection.query(
-      'DELETE FROM user_otps WHERE email = ? AND otp_type = ?',
-      [email, 'email_verification']
-    );
-
-    // Insert new OTP
-    await connection.query(
-      'INSERT INTO user_otps (email, otp_code, otp_type, expires_at, attempt_count) VALUES (?, ?, ?, ?, ?)',
-      [email, otp, 'email_verification', expiresAt, 0]
-    );
-
-    connection.release();
-
-    // Send OTP email
-    await sendEnhancedOTPEmail(email, otp, 'email_verification');
-
-    console.log('Login OTP sent successfully to:', email);
-
-    res.json({
-      success: true,
-      message: 'OTP sent successfully'
-    });
-  } catch (error) {
-    console.error('Login OTP error:', error);
-    if (connection) connection.release();
-    res.status(500).json({
-      success: false,
-      message: 'Failed to send OTP: ' + error.message
-    });
-  }
-});
-
-// Verify Login OTP
-app.post('/api/user/login/verify-otp', async (req, res) => {
-  let connection;
-  try {
-    const { email, otp } = req.body;
-
-    console.log('Login OTP verification request:', { email, otp });
-
-    if (!email || !otp) {
-      return res.status(400).json({
-        success: false,
-        message: 'Email and OTP are required'
-      });
-    }
-
-    connection = await pool.getConnection();
-
-    // Verify OTP with attempt count check
-    const [otps] = await connection.query(
-      `SELECT * FROM user_otps 
-       WHERE email = ? 
-       AND otp_code = ? 
-       AND otp_type = ? 
-       AND is_used = 0 
-       AND expires_at > NOW()
-       AND attempt_count < 5`,
-      [email, otp, 'email_verification']
-    );
-
-    console.log('Found login OTPs:', otps);
-
-    if (otps.length === 0) {
-      // Check why OTP is invalid
-      const [expiredOtps] = await connection.query(
-        `SELECT * FROM user_otps 
-         WHERE email = ? AND otp_code = ? AND otp_type = ?`,
-        [email, otp, 'email_verification']
-      );
-
-      if (expiredOtps.length > 0) {
-        if (expiredOtps[0].is_used) {
-          console.log('Login OTP already used');
-          connection.release();
-          return res.status(400).json({
-            success: false,
-            message: 'OTP has already been used'
-          });
-        } else if (expiredOtps[0].attempt_count >= 5) {
-          console.log('Login OTP exceeded max attempts');
-          connection.release();
-          return res.status(400).json({
-            success: false,
-            message: 'OTP has been blocked due to too many failed attempts. Please request a new OTP.'
-          });
-        } else {
-          console.log('Login OTP expired at:', expiredOtps[0].expires_at);
-          connection.release();
-          return res.status(400).json({
-            success: false,
-            message: 'OTP has expired'
-          });
-        }
-      } else {
-        // Increment attempt count for invalid OTP
-        const [invalidOtps] = await connection.query(
-          `SELECT * FROM user_otps 
-           WHERE email = ? 
-           AND otp_type = ? 
-           AND is_used = 0 
-           AND expires_at > NOW()`,
-          [email, 'email_verification']
-        );
-
-        if (invalidOtps.length > 0) {
-          await connection.query(
-            'UPDATE user_otps SET attempt_count = attempt_count + 1 WHERE id = ?',
-            [invalidOtps[0].id]
-          );
-        }
-
-        console.log('No valid login OTP found for this email and code');
-        connection.release();
-        return res.status(400).json({
-          success: false,
-          message: 'Invalid OTP code'
-        });
-      }
-    }
-
-    // Get user data
-    const [users] = await connection.query(
-      `SELECT uc.user_id, uc.email, uc.firebase_uid, 
-              up.first_name, up.last_name, up.phone,
-              up.house_number, up.apartment, up.landmark,
-              up.address, up.city, up.state, up.zip_code, up.country,
-              up.date_of_birth
-       FROM user_credentials uc 
-       LEFT JOIN user_profiles up ON uc.user_id = up.user_id 
-       WHERE uc.email = ? AND uc.is_active = TRUE`,
-      [email]
-    );
-
-    if (users.length === 0) {
-      connection.release();
-      return res.status(404).json({
-        success: false,
-        message: 'User not found'
-      });
-    }
-
-    const user = users[0];
-
-    // Check if profile needs completion
-    const needsProfileCompletion = !user.first_name || !user.last_name || !user.phone;
-
-    console.log('Login user profile completion status:', {
-      first_name: user.first_name,
-      last_name: user.last_name,
-      phone: user.phone,
-      needsCompletion: needsProfileCompletion
-    });
-
-    // Mark OTP as used
-    await connection.query(
-      'UPDATE user_otps SET is_used = 1 WHERE id = ?',
-      [otps[0].id]
-    );
-
-    connection.release();
-
-    // Generate JWT token using the function
-    const token = generateToken(user.user_id);
-
-    console.log('Login OTP verification successful for user:', user.email);
-
-    res.json({
-      success: true,
-      message: 'Login successful',
-      token,
-      user: user,
-      isNewUser: false,
-      needsProfileCompletion
-    });
-  } catch (error) {
-    console.error('Login verify error:', error);
-    if (connection) connection.release();
-    res.status(500).json({
-      success: false,
-      message: 'Login failed: ' + error.message
-    });
-  }
-});
-
-// ==================== PASSWORD RESET ====================
-
-// Forgot Password - Send Reset Link
-app.post('/api/user/forgot-password', async (req, res) => {
-  let connection;
-  try {
-    const { email } = req.body;
-
-    if (!email) {
-      return res.status(400).json({ success: false, message: 'Email is required' });
-    }
-
-    connection = await pool.getConnection();
-
-    // Check if user exists
-    const [users] = await connection.query(
-      'SELECT user_id, email FROM user_credentials WHERE email = ? AND is_active = TRUE',
-      [email]
-    );
-
-    if (users.length === 0) {
-      connection.release();
-      // For security, do not reveal if user exists
-      return res.json({ success: true, message: 'If your email is registered, you will receive a password reset link.' });
-    }
-
-    // Generate reset token
-    const resetToken = require('crypto').randomBytes(32).toString('hex');
-    const expiresAt = new Date(Date.now() + 3600000); // 1 hour
-
-    // Save to password_resets table (upsert)
-    await connection.query(
-      'INSERT INTO password_resets (email, token, expires_at) VALUES (?, ?, ?) ON DUPLICATE KEY UPDATE token = ?, expires_at = ?, created_at = NOW()',
-      [email, resetToken, expiresAt, resetToken, expiresAt]
-    );
-
-    connection.release();
-
-    // Send email
-    try {
-      await sendPasswordResetEmail(email, resetToken);
-    } catch (emailError) {
-      console.error('Failed to send password reset email:', emailError);
-    }
-
-    res.json({ success: true, message: 'If your email is registered, you will receive a password reset link.' });
-
-  } catch (error) {
-    console.error('Forgot password error:', error);
-    if (connection) connection.release();
-    res.status(500).json({ success: false, message: 'Failed to process request' });
-  }
-});
-
-// Reset Password - Update Password
-app.post('/api/user/reset-password', async (req, res) => {
-  let connection;
-  try {
-    const { token, newPassword, email } = req.body;
-
-    if (!token || !newPassword || !email) {
-      return res.status(400).json({ success: false, message: 'Invalid request data' });
-    }
-
-    connection = await pool.getConnection();
-
-    // Verify token
-    const [resets] = await connection.query(
-      'SELECT * FROM password_resets WHERE email = ? AND token = ? AND expires_at > NOW()',
-      [email, token]
-    );
-
-    if (resets.length === 0) {
-      connection.release();
-      return res.status(400).json({ success: false, message: 'Invalid or expired reset token' });
-    }
-
-    // Hash new password
-    const salt = await bcrypt.genSalt(10);
-    const hashedPassword = await bcrypt.hash(newPassword, salt);
-
-    // Update password
-    await connection.query(
-      'UPDATE user_credentials SET password_hash = ? WHERE email = ?',
-      [hashedPassword, email]
-    );
-
-    // Delete reset token
-    await connection.query(
-      'DELETE FROM password_resets WHERE email = ?',
-      [email]
-    );
-
-    connection.release();
-
-    res.json({ success: true, message: 'Password has been reset successfully' });
-
-  } catch (error) {
-    console.error('Reset password error:', error);
-    if (connection) connection.release();
-    res.status(500).json({ success: false, message: 'Failed to reset password' });
-  }
-});
-
-// ==================== FIREBASE GOOGLE AUTHENTICATION ====================
-
-app.post('/api/user/auth/firebase-google', async (req, res) => {
-  let connection;
-  try {
-    const { user: firebaseUser } = req.body;
-
-    console.log('Firebase Google auth request:', { email: firebaseUser?.email });
-
-    if (!firebaseUser) {
-      return res.status(400).json({
-        success: false,
-        message: 'Firebase user data is required'
-      });
-    }
-
-    const { uid: firebaseUid, email, displayName, photoURL, emailVerified } = firebaseUser;
-
-    if (!email) {
-      return res.status(400).json({
-        success: false,
-        message: 'Email is required from Firebase'
-      });
-    }
-
-    // Extract first and last name from displayName
-    let firstName = '';
-    let lastName = '';
-    if (displayName) {
-      const nameParts = displayName.split(' ');
-      firstName = nameParts[0] || '';
-      lastName = nameParts.slice(1).join(' ') || '';
-    }
-
-    connection = await pool.getConnection();
-
-    // Check if user exists with this Firebase UID or email
-    const [users] = await connection.query(
-      `SELECT uc.user_id, uc.email, uc.firebase_uid, 
-              up.first_name, up.last_name, up.phone,
-              up.house_number, up.apartment, up.landmark,
-              up.address, up.city, up.state, up.zip_code, up.country
-       FROM user_credentials uc 
-       LEFT JOIN user_profiles up ON uc.user_id = up.user_id 
-       WHERE uc.firebase_uid = ? OR uc.email = ?`,
-      [firebaseUid, email]
-    );
-
-    let userId;
-    let isNewUser = false;
-    let needsProfileCompletion = false;
-
-    if (users.length > 0) {
-      // User exists
-      const existingUser = users[0];
-      userId = existingUser.user_id;
-
-      // Check if profile needs completion
-      needsProfileCompletion = !existingUser.first_name || !existingUser.last_name || !existingUser.phone;
-
-      console.log('Existing user profile completion status:', {
-        first_name: existingUser.first_name,
-        last_name: existingUser.last_name,
-        phone: existingUser.phone,
-        needsCompletion: needsProfileCompletion
-      });
-
-      // Update Firebase UID if not set or different
-      if (!existingUser.firebase_uid || existingUser.firebase_uid !== firebaseUid) {
-        await connection.query(
-          'UPDATE user_credentials SET firebase_uid = ?, is_verified = TRUE WHERE user_id = ?',
-          [firebaseUid, userId]
-        );
-      }
-
-      // Update names if they are empty but available from Firebase
-      if ((!existingUser.first_name || !existingUser.last_name) && displayName) {
-        await connection.query(
-          'UPDATE user_profiles SET first_name = ?, last_name = ? WHERE user_id = ?',
-          [firstName, lastName, userId]
-        );
-        // Update the needsProfileCompletion after potential update
-        needsProfileCompletion = !firstName || !lastName || !existingUser.phone;
-      }
-    } else {
-      // Create new user
-      isNewUser = true;
-      userId = `user_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`;
-      needsProfileCompletion = true; // New users always need profile completion
-
-      // Start transaction
-      await connection.beginTransaction();
-
-      try {
-        // Create credentials
-        await connection.query(
-          'INSERT INTO user_credentials (user_id, email, firebase_uid, is_verified, created_at, updated_at) VALUES (?, ?, ?, ?, NOW(), NOW())',
-          [userId, email, firebaseUid, emailVerified || true]
-        );
-
-        // Create profile with Firebase data
-        await connection.query(
-          `INSERT INTO user_profiles (
-            user_id, first_name, last_name, created_at, updated_at
-          ) VALUES (?, ?, ?, NOW(), NOW())`,
-          [userId, firstName, lastName]
-        );
-
-        await connection.commit();
-      } catch (transactionError) {
-        await connection.rollback();
-        throw transactionError;
-      }
-    }
-
-    // Get complete user data
-    const [userData] = await connection.query(
-      `SELECT uc.user_id, uc.email, uc.firebase_uid, 
-              up.first_name, up.last_name, up.phone,
-              up.house_number, up.apartment, up.landmark,
-              up.address, up.city, up.state, up.zip_code, up.country
-       FROM user_credentials uc
-       LEFT JOIN user_profiles up ON uc.user_id = up.user_id
-       WHERE uc.user_id = ? AND uc.is_active = TRUE`,
-      [userId]
-    );
-
-    connection.release();
-
-    if (userData.length === 0) {
-      return res.status(404).json({
-        success: false,
-        message: 'User not found'
-      });
-    }
-
-    const user = userData[0];
-
-    // Double check needsProfileCompletion status
-    const finalNeedsProfileCompletion = !user.first_name || !user.last_name || !user.phone;
-
-    // Generate JWT token using the function
-    const token = generateToken(userId);
-
-    // Send welcome email for new users
-    if (isNewUser) {
-      try {
-        await sendAccountWelcomeEmail(email, firstName || displayName || 'Valued Customer');
-      } catch (emailError) {
-        console.error('Failed to send welcome email for Google auth:', emailError);
-      }
-    }
-
-    console.log('Firebase Google auth successful for user:', email, 'isNewUser:', isNewUser, 'needsProfileCompletion:', finalNeedsProfileCompletion);
-
-    res.json({
-      success: true,
-      message: isNewUser ? 'Registration successful' : 'Login successful',
-      token,
-      user: user,
-      isNewUser,
-      needsProfileCompletion: finalNeedsProfileCompletion
-    });
-  } catch (error) {
-    console.error('Firebase Google auth error:', error);
-    if (connection) connection.release();
-    res.status(500).json({
-      success: false,
-      message: 'Firebase authentication failed: ' + error.message
-    });
-  }
-});
-
-// Get User Profile
-app.get('/api/user/profile', async (req, res) => {
-  let connection;
-  try {
-    const token = req.headers.authorization?.replace('Bearer ', '');
-
-    if (!token) {
-      return res.status(401).json({
-        success: false,
-        message: 'Authentication required'
-      });
-    }
-
-    const decoded = jwt.verify(token, JWT_SECRET);
-    const userId = decoded.userId;
-
-    connection = await pool.getConnection();
-    const [users] = await connection.query(
-      `SELECT uc.user_id, uc.email, uc.firebase_uid, 
-              up.first_name, up.last_name, up.phone,
-              up.house_number, up.apartment, up.landmark,
-              up.address, up.city, up.state, up.zip_code, up.country
-       FROM user_credentials uc
-       LEFT JOIN user_profiles up ON uc.user_id = up.user_id
-       WHERE uc.user_id = ? AND uc.is_active = TRUE`,
-      [userId]
-    );
-
-    if (users.length === 0) {
-      connection.release();
-      return res.status(404).json({
-        success: false,
-        message: 'User not found'
-      });
-    }
-
-    connection.release();
-
-    res.json({
-      success: true,
-      user: users[0]
-    });
-  } catch (error) {
-    console.error('Get profile error:', error);
-    if (connection) connection.release();
-    res.status(500).json({
-      success: false,
-      message: 'Failed to get profile: ' + error.message
-    });
-  }
-});
-
-// Update User Profile
-app.put('/api/user/profile', async (req, res) => {
-  let connection;
-  try {
-    const token = req.headers.authorization?.replace('Bearer ', '');
-
-    if (!token) {
-      return res.status(401).json({
-        success: false,
-        message: 'Authentication required'
-      });
-    }
-
-    const decoded = jwt.verify(token, JWT_SECRET);
-    const userId = decoded.userId;
-    const userData = req.body;
-
-    console.log('Profile update request for user:', userId, 'data:', userData);
-
-    connection = await pool.getConnection();
-
-    // Upsert user profile (insert if not exists, update if exists)
-    // Assumes user_profiles.user_id is PRIMARY KEY or UNIQUE
-    const [updateResult] = await connection.query(
-      `UPDATE user_profiles SET
-          first_name = COALESCE(?, first_name),
-          last_name = COALESCE(?, last_name),
-          phone = COALESCE(?, phone),
-          house_number = COALESCE(?, house_number),
-          apartment = COALESCE(?, apartment),
-          landmark = COALESCE(?, landmark),
-          address = COALESCE(?, address),
-          city = COALESCE(?, city),
-          state = COALESCE(?, state),
-          zip_code = COALESCE(?, zip_code),
-          country = COALESCE(?, country),
-          updated_at = NOW()
-       WHERE user_id = ?`,
-      [
-        userData.first_name === undefined ? null : userData.first_name,
-        userData.last_name === undefined ? null : userData.last_name,
-        userData.phone === undefined ? null : userData.phone,
-        userData.house_number === undefined ? null : userData.house_number,
-        userData.apartment === undefined ? null : userData.apartment,
-        userData.landmark === undefined ? null : userData.landmark,
-        userData.address === undefined ? null : userData.address,
-        userData.city === undefined ? null : userData.city,
-        userData.state === undefined ? null : userData.state,
-        userData.zip_code === undefined ? null : userData.zip_code,
-        userData.country === undefined ? null : userData.country,
-        userId
-      ]
-    );
-
-    if (!updateResult || updateResult.affectedRows === 0) {
-      connection.release();
-      return res.status(404).json({
-        success: false,
-        message: 'Profile not found for update'
-      });
-    }
-
-    // Get updated profile
-    const [users] = await connection.query(
-      `SELECT uc.user_id, uc.email, uc.firebase_uid, 
-              up.first_name, up.last_name, up.phone,
-              up.house_number, up.apartment, up.landmark,
-              up.address, up.city, up.state, up.zip_code, up.country
-       FROM user_credentials uc
-       LEFT JOIN user_profiles up ON uc.user_id = up.user_id
-       WHERE uc.user_id = ? AND uc.is_active = TRUE`,
-      [userId]
-    );
-
-    connection.release();
-
-    if (users.length === 0) {
-      return res.status(404).json({
-        success: false,
-        message: 'User not found'
-      });
-    }
-
-    console.log('Profile updated successfully for user:', userId);
-
-    res.json({
-      success: true,
-      message: 'Profile updated successfully',
-      user: users[0]
-    });
-  } catch (error) {
-    console.error('Update profile error:', error);
-    if (connection) connection.release();
-    res.status(500).json({
-      success: false,
-      message: 'Failed to update profile: ' + error.message
-    });
-  }
-});
-
-// Get countries list (try DB, fallback to static list)
-app.get('/api/countries', async (req, res) => {
-  let connection;
-  try {
-    connection = await pool.getConnection();
-
-    // Try to query a countries table if it exists
-    try {
-      const [rows] = await connection.query('SELECT code, name FROM countries ORDER BY name');
-      connection.release();
-      if (rows && rows.length > 0) {
-        return res.json({ success: true, countries: rows });
-      }
-    } catch (dbErr) {
-      // If table doesn't exist or query fails, fall back to static list
-      connection.release();
-    }
-
-    // Fallback static list (code, name)
-    const staticCountries = [
-      { code: 'AF', name: 'Afghanistan' }, { code: 'AL', name: 'Albania' }, { code: 'DZ', name: 'Algeria' }, { code: 'AD', name: 'Andorra' }, { code: 'AO', name: 'Angola' }, { code: 'AR', name: 'Argentina' }, { code: 'AM', name: 'Armenia' }, { code: 'AU', name: 'Australia' }, { code: 'AT', name: 'Austria' }, { code: 'AZ', name: 'Azerbaijan' }, { code: 'BD', name: 'Bangladesh' }, { code: 'BB', name: 'Barbados' }, { code: 'BY', name: 'Belarus' }, { code: 'BE', name: 'Belgium' }, { code: 'BJ', name: 'Benin' }, { code: 'BT', name: 'Bhutan' }, { code: 'BO', name: 'Bolivia' }, { code: 'BA', name: 'Bosnia and Herzegovina' }, { code: 'BW', name: 'Botswana' }, { code: 'BR', name: 'Brazil' }, { code: 'BN', name: 'Brunei' }, { code: 'BG', name: 'Bulgaria' }, { code: 'BF', name: 'Burkina Faso' }, { code: 'BI', name: 'Burundi' }, { code: 'KH', name: 'Cambodia' }, { code: 'CM', name: 'Cameroon' }, { code: 'CA', name: 'Canada' }, { code: 'CV', name: 'Cabo Verde' }, { code: 'CL', name: 'Chile' }, { code: 'CN', name: 'China' }, { code: 'CO', name: 'Colombia' }, { code: 'CR', name: 'Costa Rica' }, { code: 'HR', name: 'Croatia' }, { code: 'CU', name: 'Cuba' }, { code: 'CY', name: 'Cyprus' }, { code: 'CZ', name: 'Czech Republic' }, { code: 'DK', name: 'Denmark' }, { code: 'DO', name: 'Dominican Republic' }, { code: 'EC', name: 'Ecuador' }, { code: 'EG', name: 'Egypt' }, { code: 'SV', name: 'El Salvador' }, { code: 'EE', name: 'Estonia' }, { code: 'ET', name: 'Ethiopia' }, { code: 'FI', name: 'Finland' }, { code: 'FR', name: 'France' }, { code: 'DE', name: 'Germany' }, { code: 'GH', name: 'Ghana' }, { code: 'GR', name: 'Greece' }, { code: 'GT', name: 'Guatemala' }, { code: 'GN', name: 'Guinea' }, { code: 'GY', name: 'Guyana' }, { code: 'HT', name: 'Haiti' }, { code: 'HN', name: 'Honduras' }, { code: 'HU', name: 'Hungary' }, { code: 'IS', name: 'Iceland' }, { code: 'IN', name: 'India' }, { code: 'ID', name: 'Indonesia' }, { code: 'IR', name: 'Iran' }, { code: 'IQ', name: 'Iraq' }, { code: 'IE', name: 'Ireland' }, { code: 'IL', name: 'Israel' }, { code: 'IT', name: 'Italy' }, { code: 'JP', name: 'Japan' }, { code: 'JO', name: 'Jordan' }, { code: 'KZ', name: 'Kazakhstan' }, { code: 'KE', name: 'Kenya' }, { code: 'KR', name: 'South Korea' }, { code: 'KW', name: 'Kuwait' }, { code: 'KG', name: 'Kyrgyzstan' }, { code: 'LV', name: 'Latvia' }, { code: 'LB', name: 'Lebanon' }, { code: 'LT', name: 'Lithuania' }, { code: 'LU', name: 'Luxembourg' }, { code: 'MK', name: 'North Macedonia' }, { code: 'MG', name: 'Madagascar' }, { code: 'MW', name: 'Malawi' }, { code: 'MY', name: 'Malaysia' }, { code: 'MV', name: 'Maldives' }, { code: 'ML', name: 'Mali' }, { code: 'MT', name: 'Malta' }, { code: 'MH', name: 'Marshall Islands' }, { code: 'MR', name: 'Mauritania' }, { code: 'MU', name: 'Mauritius' }, { code: 'MX', name: 'Mexico' }, { code: 'MD', name: 'Moldova' }, { code: 'MC', name: 'Monaco' }, { code: 'MN', name: 'Mongolia' }, { code: 'ME', name: 'Montenegro' }, { code: 'MA', name: 'Morocco' }, { code: 'MZ', name: 'Mozambique' }, { code: 'MM', name: 'Myanmar' }, { code: 'NA', name: 'Namibia' }, { code: 'NP', name: 'Nepal' }, { code: 'NL', name: 'Netherlands' }, { code: 'NZ', name: 'New Zealand' }, { code: 'NI', name: 'Nicaragua' }, { code: 'NG', name: 'Nigeria' }, { code: 'NO', name: 'Norway' }, { code: 'OM', name: 'Oman' }, { code: 'PK', name: 'Pakistan' }, { code: 'PW', name: 'Palau' }, { code: 'PA', name: 'Panama' }, { code: 'PG', name: 'Papua New Guinea' }, { code: 'PY', name: 'Paraguay' }, { code: 'PE', name: 'Peru' }, { code: 'PH', name: 'Philippines' }, { code: 'PL', name: 'Poland' }, { code: 'PT', name: 'Portugal' }, { code: 'QA', name: 'Qatar' }, { code: 'RO', name: 'Romania' }, { code: 'RU', name: 'Russia' }, { code: 'SA', name: 'Saudi Arabia' }, { code: 'SN', name: 'Senegal' }, { code: 'RS', name: 'Serbia' }, { code: 'SC', name: 'Seychelles' }, { code: 'SL', name: 'Sierra Leone' }, { code: 'SG', name: 'Singapore' }, { code: 'SK', name: 'Slovakia' }, { code: 'SI', name: 'Slovenia' }, { code: 'SB', name: 'Solomon Islands' }, { code: 'SO', name: 'Somalia' }, { code: 'ZA', name: 'South Africa' }, { code: 'ES', name: 'Spain' }, { code: 'LK', name: 'Sri Lanka' }, { code: 'SD', name: 'Sudan' }, { code: 'SR', name: 'Suriname' }, { code: 'SE', name: 'Sweden' }, { code: 'CH', name: 'Switzerland' }, { code: 'SY', name: 'Syria' }, { code: 'TW', name: 'Taiwan' }, { code: 'TJ', name: 'Tajikistan' }, { code: 'TZ', name: 'Tanzania' }, { code: 'TH', name: 'Thailand' }, { code: 'TL', name: 'Timor-Leste' }, { code: 'TG', name: 'Togo' }, { code: 'TO', name: 'Tonga' }, { code: 'TT', name: 'Trinidad and Tobago' }, { code: 'TN', name: 'Tunisia' }, { code: 'TR', name: 'Turkey' }, { code: 'TM', name: 'Turkmenistan' }, { code: 'TV', name: 'Tuvalu' }, { code: 'UG', name: 'Uganda' }, { code: 'UA', name: 'Ukraine' }, { code: 'AE', name: 'United Arab Emirates' }, { code: 'GB', name: 'United Kingdom' }, { code: 'US', name: 'United States' }, { code: 'UY', name: 'Uruguay' }, { code: 'UZ', name: 'Uzbekistan' }, { code: 'VU', name: 'Vanuatu' }, { code: 'VA', name: 'Vatican City' }, { code: 'VE', name: 'Venezuela' }, { code: 'VN', name: 'Vietnam' }, { code: 'YE', name: 'Yemen' }, { code: 'ZM', name: 'Zambia' }, { code: 'ZW', name: 'Zimbabwe' }
-    ];
-
-    return res.json({ success: true, countries: staticCountries });
-  } catch (error) {
-    console.error('Countries endpoint error:', error);
-    if (connection) connection.release();
-    res.status(500).json({ success: false, message: 'Failed to get countries' });
-  }
-});
-
-// Get User Orders
-app.get('/api/user/orders', async (req, res) => {
-  let connection;
-  try {
-    const token = req.headers.authorization?.replace('Bearer ', '');
-    if (!token) {
-      return res.status(401).json({ success: false, message: 'Authentication required' });
-    }
-    const decoded = jwt.verify(token, JWT_SECRET);
-    const userId = decoded.userId;
-
-    connection = await pool.getConnection();
-
-    // Lookup user email from credentials to match orders by email as a fallback
-    const [credRows] = await connection.query(
-      'SELECT email FROM user_credentials WHERE user_id = ? LIMIT 1',
-      [userId]
-    );
-    const userEmail = credRows && credRows[0] ? credRows[0].email : null;
-
-    const [rows] = await connection.query(
-      `SELECT * FROM orders 
-       WHERE user_id = ? ${userEmail ? 'OR JSON_UNQUOTE(JSON_EXTRACT(customer_info, "$.email")) = ?' : ''}
-       ORDER BY created_at DESC`,
-      userEmail ? [userId, userEmail] : [userId]
-    );
-
-    connection.release();
-
-    const parsed = (rows || []).map(o => {
-      let customer_info = o.customer_info;
-      let items = o.items;
-      let totals = o.totals;
-      let shipping_address = o.shipping_address;
-      try { customer_info = typeof customer_info === 'string' ? JSON.parse(customer_info) : customer_info; } catch { }
-      try { items = typeof items === 'string' ? JSON.parse(items) : items; } catch { }
-      try { totals = typeof totals === 'string' ? JSON.parse(totals) : totals; } catch { }
-      try { shipping_address = typeof shipping_address === 'string' ? JSON.parse(shipping_address) : shipping_address; } catch { }
-      const firstItem = Array.isArray(items) && items[0] ? items[0] : null;
-      const product_details = firstItem ? {
-        product_name: firstItem.product_name || firstItem.name || 'N/A',
-        image: firstItem.image || null,
-        price: firstItem.price || 0,
-        quantity: firstItem.quantity || 1
-      } : { product_name: 'N/A' };
-      return {
-        order_id: o.order_id,
-        items: Array.isArray(items) ? items : [],
-        product_details,
-        order_date: o.created_at,
-        status: o.status,
-        total_amount: totals && typeof totals.total !== 'undefined' ? totals.total : null,
-        shipping_address,
-        payment_method: o.payment_method,
-        tracking_number: o.tracking_number || null,
-        shipping_status: o.shipping_status || o.status || null,
-        notes: o.notes || null
-      };
-    });
-
-    res.json({ success: true, orders: parsed });
-  } catch (error) {
-    if (connection) connection.release();
-    res.status(500).json({ success: false, message: 'Failed to get orders: ' + error.message });
-  }
-});
-
-// Get user wishlist
-app.get('/api/user/wishlist', async (req, res) => {
-  let connection;
-  try {
-    const token = req.headers.authorization?.replace('Bearer ', '');
-    if (!token) {
-      return res.status(401).json({ success: false, message: 'Authentication required' });
-    }
-    const decoded = jwt.verify(token, JWT_SECRET);
-    const userId = decoded.userId;
-
-    connection = await pool.getConnection();
-    const [profileRows] = await connection.query('SELECT id FROM user_profiles WHERE user_id = ? LIMIT 1', [userId]);
-    if (!profileRows || profileRows.length === 0) {
-      connection.release();
-      return res.status(400).json({ success: false, message: 'Profile not found for user' });
-    }
-    const profileId = profileRows[0].id;
-    const [rows] = await connection.query(
-      `SELECT uw.product_id AS _id,
-              p.product_name,
-              COALESCE(p.discounted_price, p.price) AS price,
-              p.images
-       FROM user_wishlist uw
-       JOIN products p ON p.id = uw.product_id
-       WHERE uw.user_id = ?
-       ORDER BY uw.added_at DESC`,
-      [profileId]
-    );
-    connection.release();
-
-    const wishlist = (rows || []).map(r => {
-      let firstImage = null;
-      try {
-        const imgs = typeof r.images === 'string' ? JSON.parse(r.images || '[]') : (r.images || []);
-        if (Array.isArray(imgs) && imgs.length > 0) {
-          firstImage = imgs[0] || null;
-        }
-      } catch { }
-      const image = firstImage
-        ? (String(firstImage).startsWith('http') ? firstImage : `https://api.yokebud.fi${String(firstImage).startsWith('/') ? '' : '/'}${firstImage}`)
-        : null;
-      return { _id: r._id, product_name: r.product_name, price: r.price, image };
-    });
-
-    res.json({ success: true, wishlist });
-  } catch (error) {
-    if (connection) connection.release();
-    res.status(500).json({ success: false, message: 'Failed to fetch wishlist: ' + error.message });
-  }
-});
-
-// Add item to wishlist
-app.post('/api/user/wishlist', async (req, res) => {
-  let connection;
-  try {
-    const token = req.headers.authorization?.replace('Bearer ', '');
-    if (!token) {
-      return res.status(401).json({ success: false, message: 'Authentication required' });
-    }
-    const decoded = jwt.verify(token, JWT_SECRET);
-    const userId = decoded.userId;
-    const { product_id } = req.body || {};
-
-    const pid = parseInt(product_id);
-    if (!pid || isNaN(pid)) {
-      return res.status(400).json({ success: false, message: 'Invalid product_id' });
-    }
-
-    connection = await pool.getConnection();
-    const [profileRows] = await connection.query('SELECT id FROM user_profiles WHERE user_id = ? LIMIT 1', [userId]);
-    if (!profileRows || profileRows.length === 0) {
-      connection.release();
-      return res.status(400).json({ success: false, message: 'Profile not found for user' });
-    }
-    const profileId = profileRows[0].id;
-    const [exists] = await connection.query('SELECT id FROM products WHERE id = ? LIMIT 1', [pid]);
-    if (!exists || exists.length === 0) {
-      connection.release();
-      return res.status(404).json({ success: false, message: 'Product not found' });
-    }
-
-    try {
-      await connection.query(
-        'INSERT INTO user_wishlist (user_id, product_id) VALUES (?, ?)',
-        [profileId, pid]
-      );
-      connection.release();
-      return res.json({ success: true, message: 'Added to wishlist' });
-    } catch (e) {
-      connection.release();
-      if (e && e.code === 'ER_DUP_ENTRY') {
-        return res.json({ success: true, message: 'Already in wishlist' });
-      }
-      if (e && (e.code === 'ER_NO_REFERENCED_ROW_2' || e.errno === 1452)) {
-        return res.status(400).json({ success: false, message: 'Cannot add: related user or product not found' });
-      }
-      return res.status(500).json({ success: false, message: 'Failed to add to wishlist: ' + (e.message || e) });
-    }
-  } catch (error) {
-    if (connection) connection.release();
-    res.status(500).json({ success: false, message: 'Failed to add to wishlist: ' + error.message });
-  }
-});
-
-// Remove item from wishlist
-app.delete('/api/user/wishlist/:productId', async (req, res) => {
-  let connection;
-  try {
-    const token = req.headers.authorization?.replace('Bearer ', '');
-    if (!token) {
-      return res.status(401).json({ success: false, message: 'Authentication required' });
-    }
-    const decoded = jwt.verify(token, JWT_SECRET);
-    const userId = decoded.userId;
-    const pid = parseInt(req.params.productId);
-    if (!pid || isNaN(pid)) {
-      return res.status(400).json({ success: false, message: 'Invalid productId' });
-    }
-
-    connection = await pool.getConnection();
-    const [profileRows] = await connection.query('SELECT id FROM user_profiles WHERE user_id = ? LIMIT 1', [userId]);
-    if (!profileRows || profileRows.length === 0) {
-      connection.release();
-      return res.status(400).json({ success: false, message: 'Profile not found for user' });
-    }
-    const profileId = profileRows[0].id;
-    const [result] = await connection.query('DELETE FROM user_wishlist WHERE user_id = ? AND product_id = ?', [profileId, pid]);
-    connection.release();
-    const removed = result && result.affectedRows > 0;
-    res.json({ success: true, removed });
-  } catch (error) {
-    if (connection) connection.release();
-    res.status(500).json({ success: false, message: 'Failed to remove from wishlist: ' + error.message });
-  }
-});
-
-// Check if product exists in wishlist
-app.get('/api/user/wishlist/check/:productId', async (req, res) => {
-  let connection;
-  try {
-    const token = req.headers.authorization?.replace('Bearer ', '');
-    if (!token) {
-      return res.status(200).json({ success: true, exists: false });
-    }
-    const decoded = jwt.verify(token, JWT_SECRET);
-    const userId = decoded.userId;
-    const pid = parseInt(req.params.productId);
-    if (!pid || isNaN(pid)) {
-      return res.status(400).json({ success: false, message: 'Invalid productId' });
-    }
-    connection = await pool.getConnection();
-    const [profileRows] = await connection.query('SELECT id FROM user_profiles WHERE user_id = ? LIMIT 1', [userId]);
-    if (!profileRows || profileRows.length === 0) {
-      connection.release();
-      return res.json({ success: true, exists: false });
-    }
-    const profileId = profileRows[0].id;
-    const [rows] = await connection.query('SELECT 1 FROM user_wishlist WHERE user_id = ? AND product_id = ? LIMIT 1', [profileId, pid]);
-    connection.release();
-    res.json({ success: true, exists: !!(rows && rows.length) });
-  } catch (error) {
-    if (connection) connection.release();
-    res.status(500).json({ success: false, message: 'Failed to check wishlist: ' + error.message });
-  }
-});
-
-// Delete User Account
-app.delete('/api/user/account', async (req, res) => {
-  let connection;
-  try {
-    const token = req.headers.authorization?.replace('Bearer ', '');
-
-    if (!token) {
-      return res.status(401).json({
-        success: false,
-        message: 'Authentication required'
-      });
-    }
-
-    const decoded = jwt.verify(token, process.env.JWT_SECRET);
-    const userId = decoded.userId;
-
-    console.log('Account deletion request for user:', userId);
-
-    connection = await pool.getConnection();
-
-    // Soft delete user (set is_active to false)
-    await connection.query(
-      'UPDATE user_credentials SET is_active = FALSE, updated_at = NOW() WHERE user_id = ?',
-      [userId]
-    );
-
-    connection.release();
-
-    console.log('Account deleted successfully for user:', userId);
-
-    res.json({
-      success: true,
-      message: 'Account deleted successfully'
-    });
-  } catch (error) {
-    console.error('Delete account error:', error);
-    if (connection) connection.release();
-    res.status(500).json({
-      success: false,
-      message: 'Failed to delete account: ' + error.message
-    });
-  }
-});
-
-// Logout
-app.post('/api/user/logout', async (req, res) => {
-  try {
-    const token = req.headers.authorization?.replace('Bearer ', '');
-
-    if (token) {
-      // In a real app, you might want to blacklist the token
-      // For now, we'll just return success
-      console.log('User logout with token');
-    }
-
-    res.json({
-      success: true,
-      message: 'Logged out successfully'
-    });
-  } catch (error) {
-    console.error('Logout error:', error);
-    res.status(500).json({
-      success: false,
-      message: 'Logout failed: ' + error.message
-    });
-  }
-});
-
-
-// ==================== ORDER MANAGEMENT API ====================
-
-// Save order from checkout
-app.post('/api/checkout', async (req, res) => {
-  let connection;
-  try {
-    const {
-      customerInfo,
-      paymentMethod,
-      paymentId,
-      items,
-      customizationNotes,
-      customizationFile,
-      totals,
-      estimatedDelivery,
-      productionTime
-    } = req.body;
-
-    console.log('Received order data:', {
-      customerInfo,
-      paymentMethod,
-      itemsCount: items?.length,
-      totals
-    });
-
-    // Validate required fields
-    if (!customerInfo || !items || !totals) {
-      return res.status(400).json({
-        success: false,
-        message: 'Missing required order data'
-      });
-    }
-
-    connection = await pool.getConnection();
-
-    const authHeader = req.headers.authorization || '';
-    const tokenRaw = authHeader.startsWith('Bearer ') ? authHeader.replace('Bearer ', '') : null;
-    let authUserId = null;
-    if (tokenRaw) {
-      try {
-        const decoded = jwt.verify(tokenRaw, JWT_SECRET);
-        authUserId = decoded && decoded.userId ? decoded.userId : null;
-      } catch (_) { }
-    }
-
-    if (paymentId) {
-      const [existing] = await connection.query(
-        'SELECT order_id FROM orders WHERE payment_id = ? LIMIT 1',
-        [paymentId]
-      );
-      if (existing && existing.length) {
-        connection.release();
-        return res.json({
-          success: true,
-          message: 'Order already recorded',
-          orderId: existing[0].order_id
-        });
-      }
-    }
-
-    await connection.beginTransaction();
-
-    try {
-      const arrItems = Array.isArray(items) ? items : [];
-      const processedItems = arrItems.map(it => {
-        const freeShippingConfig = getNormalizedFreeShippingConfig(it);
-        return {
-          ...it,
-          free_shipping: freeShippingConfig.enabled,
-          free_shipping_min_amount: freeShippingConfig.minimumAmount
-        };
-      });
-
-      for (const it of processedItems) {
-        const pid = it && it.id != null ? Number(it.id) : null;
-        const qty = it && it.quantity != null ? Number(it.quantity) : 0;
-        if (!pid || qty <= 0) continue;
-        const [prodRows] = await connection.query('SELECT stock, stock_status, is_preorder FROM products WHERE id = ? FOR UPDATE', [pid]);
-        if (!prodRows || prodRows.length === 0) throw new Error('Product not found');
-
-        const isPreorder = prodRows[0].stock_status === 'Pre-order' || prodRows[0].is_preorder === 1;
-        const currentStock = Number(prodRows[0].stock || 0);
-
-        if (!isPreorder && currentStock < qty) throw new Error('Insufficient stock');
-
-        const [variantRows] = await connection.query('SELECT color, size, quantity FROM product_variants WHERE product_id = ? FOR UPDATE', [pid]);
-        const units = Array.isArray(it.units) ? it.units : [];
-        const hasVariants = Array.isArray(variantRows) && variantRows.length > 0;
-        if (!isPreorder && hasVariants && units.length > 0) {
-          const map = new Map();
-          for (const u of units) {
-            const c = u && u.color != null ? String(u.color) : null;
-            const s = u && u.size != null ? String(u.size) : null;
-            const key = `${c ?? ''}|${s ?? ''}`;
-            map.set(key, (map.get(key) || 0) + 1);
-          }
-          for (const [key, need] of map.entries()) {
-            const parts = key.split('|');
-            const c = parts[0] !== '' ? parts[0] : null;
-            const s = parts[1] !== '' ? parts[1] : null;
-            const match = (variantRows || []).find(v => (v.color == null ? c == null : String(v.color) === String(c)) && (v.size == null ? s == null : String(v.size) === String(s)));
-            const available = match ? Number(match.quantity || 0) : 0;
-            if (available < need) throw new Error('Insufficient variant stock');
-          }
-          for (const [key, dec] of map.entries()) {
-            const parts = key.split('|');
-            const c = parts[0] !== '' ? parts[0] : null;
-            const s = parts[1] !== '' ? parts[1] : null;
-            await connection.query(
-              'UPDATE product_variants SET quantity = quantity - ? WHERE product_id = ? AND color <=> ? AND size <=> ?',
-              [dec, pid, c, s]
-            );
-          }
-        }
-        if (!isPreorder) {
-          await connection.query('UPDATE products SET stock = stock - ? WHERE id = ?', [qty, pid]);
-        }
-      }
-      // After updating stock and variants, recompute shipping server-side to avoid client tampering
-      const computeServerShipping = (itemsArr, country, city) => {
-        if (!itemsArr || itemsArr.length === 0) return 0;
-
-        const countryRates = {
-          "Finland": { base: 3.0, zones: { "Helsinki": 2.5, "Espoo": 2.5, "Tampere": 2.8, "Vantaa": 2.5, "Oulu": 3.2, "Turku": 2.8 } },
-          "Sweden": { base: 8.0 },
-          "Norway": { base: 10.0 },
-          "Denmark": { base: 8.0 },
-          "Germany": { base: 12.0 },
-          "France": { base: 12.0 },
-          "United Kingdom": { base: 15.0 },
-          "United States": { base: 30.0, zones: { "New York": 28, "California": 32, "Texas": 31, "Florida": 30 } },
-          "Canada": { base: 35.0 },
-          "Australia": { base: 40.0 },
-          "Japan": { base: 35.0 },
-          "China": { base: 38.0 },
-          "India": { base: 42.0 }
-        };
-
-        const weightBrackets = [
-          { max: 0.5, rate: 0 },
-          { max: 1, rate: 0 },
-          { max: 2, rate: 3 },
-          { max: 5, rate: 8 },
-          { max: 10, rate: 15 },
-          { max: 20, rate: 25 },
-          { max: Infinity, rate: 40 }
-        ];
-
-        const defaultCountryConfig = { base: 15.0 };
-
-        const totalActualWeight = itemsArr.reduce((sum, item) => {
-          let itemWeight = 0.2;
-          const category = (item.category || (item.product && item.product.category) || '').toString().toLowerCase();
-          if (item.shipping) {
-            itemWeight = Number(item.shipping) || itemWeight;
-          } else if (item.weight) {
-            itemWeight = Number(item.weight) || itemWeight;
-          } else if (item.product && item.product.shipping) {
-            itemWeight = Number(item.product.shipping) || itemWeight;
-          } else if (item.product && item.product.weight) {
-            itemWeight = Number(item.product.weight) || itemWeight;
-          } else {
-            if (category.includes('hoodie') || category.includes('hoody')) itemWeight = 0.6;
-            else if (category.includes('apparel') || category.includes('tshirt') || category.includes('t-shirt') || category.includes('clothing')) itemWeight = 0.25;
-            else if (category.includes('jewelry') || category.includes('accessory')) itemWeight = 0.1;
-            else if (category.includes('mug') || category.includes('ceramic')) itemWeight = 0.5;
-          }
-          return sum + (itemWeight * (Number(item.quantity) || 1));
-        }, 0);
-
-        const totalVolumetricWeight = itemsArr.reduce((sum, item) => {
-          let dimensions = null;
-          if (item.customization_dimensions || (item.product && item.product.customization_dimensions)) {
-            dimensions = item.customization_dimensions || (item.product && item.product.customization_dimensions);
-            if (typeof dimensions === 'string') {
-              try { dimensions = JSON.parse(dimensions); } catch (e) { dimensions = null; }
-            }
-          }
-          if (!dimensions) return sum;
-          const h = Number(dimensions.height?.value || 0);
-          const w = Number(dimensions.width?.value || 0);
-          const t = Number(dimensions.thickness?.value || 0);
-          const itemVol = (h * w * t) / 5000;
-          return sum + (itemVol * (Number(item.quantity) || 1));
-        }, 0);
-
-        const billableWeight = Math.max(totalActualWeight, totalVolumetricWeight, 0.1);
-
-        const countryConfig = (countryRates[country] || defaultCountryConfig);
-        let baseRate = countryConfig.base;
-        if (countryConfig.zones && city && countryConfig.zones[city]) baseRate = countryConfig.zones[city];
-
-        let weightSurcharge = 0;
-        for (const bracket of weightBrackets) {
-          if (billableWeight <= bracket.max) { weightSurcharge = bracket.rate; break; }
-        }
-
-        const packagingCost = Math.min(billableWeight * 0.5, 5.0);
-        const totalShipping = baseRate + weightSurcharge + packagingCost;
-        return Math.round(totalShipping * 100) / 100;
-      };
-
-      // Compute server-side shipping and override client-sent shipping to prevent tampering
-      try {
-        const promo = Number(req.body?.totals?.promoDiscount || req.body?.totals?.promo || 0) || 0;
-        const subtotal = Number(req.body?.totals?.subtotal);
-        const merchandiseTotal = Math.max(
-          (Number.isFinite(subtotal) ? subtotal : calculateItemsMerchandiseTotal(processedItems)) - promo,
-          0
-        );
-        const freeShippingStatus = getFreeShippingStatus(processedItems, merchandiseTotal);
-        const requestedShippingMethod = String(req.body?.totals?.shippingMethod || 'automatic');
-        const effectiveShippingMethod = requestedShippingMethod === 'pickup'
-          ? 'pickup'
-          : (freeShippingStatus.qualifies ? 'free' : 'automatic');
-        const serverShipping = effectiveShippingMethod === 'automatic'
-          ? computeServerShipping(processedItems, customerInfo.country, customerInfo.city)
-          : 0;
-        if (!totals || typeof totals !== 'object') {
-          req.body.totals = {};
-        }
-        req.body.totals.shipping = serverShipping;
-        req.body.totals.shippingMethod = effectiveShippingMethod;
-        // Recalculate grand total if subtotal present
-        if (req.body.totals && typeof req.body.totals.subtotal === 'number') {
-          req.body.totals.total = Math.round(((req.body.totals.subtotal - promo) + serverShipping) * 100) / 100;
-        }
-        // Replace items with processedItems for saving
-        req.body.items = processedItems;
-      } catch (e) {
-        console.warn('Server shipping calc failed, proceeding with client totals', e);
-      }
-    } catch (e) {
-      try { await connection.rollback(); } catch { }
-      connection.release();
-      return res.status(400).json({ success: false, message: e.message || 'Stock update failed' });
-    }
-
-    // Generate unique order ID
-    const orderId = `ORD-${Date.now()}-${Math.random().toString(36).substr(2, 5).toUpperCase()}`;
-
-    // Prepare order data for database
-    const orderData = {
-      order_id: orderId,
-      user_id: authUserId || null,
-      customer_info: JSON.stringify(customerInfo),
-      items: JSON.stringify(typeof processedItems !== 'undefined' ? processedItems : items),
-      totals: JSON.stringify(req.body && req.body.totals ? req.body.totals : totals),
-      payment_method: paymentMethod,
-      payment_id: paymentId || null,
-      status: 'Pending',
-      customization_data: JSON.stringify({
-        notes: customizationNotes,
-        file: customizationFile,
-        customizationData: req.body.customizationData || {}
-      }),
-      design_files: JSON.stringify(req.body.designFiles || req.body.design_files || []),
-      estimated_delivery: estimatedDelivery,
-      production_time: productionTime,
-      shipping_address: JSON.stringify({
-        address: customerInfo.address,
-        city: customerInfo.city,
-        state: customerInfo.state,
-        zip: customerInfo.zip,
-        country: customerInfo.country
-      }),
-      billing_address: JSON.stringify({
-        name: `${customerInfo.firstName} ${customerInfo.lastName}`,
-        email: customerInfo.email,
-        phone: customerInfo.phone,
-        address: customerInfo.address,
-        city: customerInfo.city,
-        state: customerInfo.state,
-        zip: customerInfo.zip,
-        country: customerInfo.country
-      }),
-      notes: customizationNotes
-    };
-
-    // Insert order into database
-    const [result] = await connection.query(
-      `INSERT INTO orders SET ?`,
-      [orderData]
-    );
-
-    await connection.commit();
-    connection.release();
-
-    console.log('Order saved successfully:', orderId);
-
-    // Send order confirmation email
-    try {
-      await sendOrderConfirmationEmail(orderId, customerInfo, (typeof processedItems !== 'undefined' ? processedItems : items), (req.body && req.body.totals ? req.body.totals : totals));
-      // Send admin notification
-      await sendAdminNewOrderEmail(orderId, customerInfo, (typeof processedItems !== 'undefined' ? processedItems : items), (req.body && req.body.totals ? req.body.totals : totals));
-    } catch (e) {
-      console.error('Order email error:', e.message || e);
-    }
-
-    res.json({
-      success: true,
-      message: 'Order placed successfully',
-      orderId: orderId
-    });
-
-  } catch (error) {
-    console.error('Order save error:', error);
-    if (connection) connection.release();
-    res.status(500).json({
-      success: false,
-      message: 'Failed to save order: ' + error.message
-    });
-  }
-});
-
-// Upload design files for checkout
-app.post('/api/checkout/upload-design', async (req, res) => {
-  try {
-    if (!req.files || Object.keys(req.files).length === 0) {
-      return res.status(400).json({ success: false, message: 'No files were uploaded.' });
-    }
-
-    const files = Array.isArray(req.files.files) ? req.files.files : [req.files.files];
-    const uploadResults = [];
-
-    for (const file of files) {
-      const allowedTypes = ['image/jpeg', 'image/png', 'image/webp', 'image/gif', 'application/pdf'];
-      if (!allowedTypes.includes(file.mimetype)) {
-        return res.status(400).json({ success: false, message: 'Invalid file type. Only images and PDFs are allowed.' });
-      }
-
-      try {
-        const result = await new Promise((resolve, reject) => {
-          const uploadOptions = {
-            folder: 'yokebud-craft/checkout/designs',
-            public_id: `design_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`,
-            resource_type: 'auto'
-          };
-
-          // If useTempFiles is true, use the temp file path
-          if (file.tempFilePath) {
-            cloudinary.uploader.upload(file.tempFilePath, uploadOptions, (error, result) => {
-              if (error) reject(error);
-              else resolve(result);
-            });
-          } else {
-            const uploadStream = cloudinary.uploader.upload_stream(uploadOptions, (error, result) => {
-              if (error) reject(error);
-              else resolve(result);
-            });
-            uploadStream.end(file.data);
-          }
-        });
-
-        uploadResults.push({
-          url: result.secure_url,
-          public_id: result.public_id,
-          name: file.name,
-          type: file.mimetype,
-          size: file.size
-        });
-      } catch (e) {
-        console.error('Cloudinary upload error:', e);
-        return res.status(500).json({ success: false, message: 'Failed to upload file to storage', error: e.message });
-      }
-    }
-
-    res.json({ success: true, files: uploadResults });
-  } catch (error) {
-    console.error('Checkout upload error:', error);
-    res.status(500).json({ success: false, message: 'Failed to process upload', error: error.message });
-  }
-});
-
-// Get all orders for admin
-app.get('/api/orders', async (req, res) => {
-  let connection;
-  try {
-    connection = await pool.getConnection();
-    const [orders] = await connection.query(
-      'SELECT * FROM orders ORDER BY created_at DESC'
-    );
-
-    const parsedOrders = (orders || []).map(order => {
-      let customer_info = order.customer_info;
-      let items = order.items;
-      let totals = order.totals;
-      let customization_data = order.customization_data;
-      let design_files = order.design_files;
-      let shipping_address = order.shipping_address;
-      let billing_address = order.billing_address;
-      try { customer_info = typeof customer_info === 'string' ? JSON.parse(customer_info) : customer_info; } catch { }
-      try { items = typeof items === 'string' ? JSON.parse(items) : items; } catch { }
-      try { totals = typeof totals === 'string' ? JSON.parse(totals) : totals; } catch { }
-      try { customization_data = typeof customization_data === 'string' ? JSON.parse(customization_data) : customization_data; } catch { }
-      try { design_files = typeof design_files === 'string' ? JSON.parse(design_files) : design_files; } catch { }
-      try { shipping_address = typeof shipping_address === 'string' ? JSON.parse(shipping_address) : shipping_address; } catch { }
-      try { billing_address = typeof billing_address === 'string' ? JSON.parse(billing_address) : billing_address; } catch { }
-      const product_name = (Array.isArray(items) && items[0] && (items[0].product_name || items[0].name)) || order.product_name || 'N/A';
-      return {
-        ...order,
-        customer_info,
-        items,
-        totals,
-        customization_data,
-        design_files,
-        shipping_address,
-        billing_address,
-        customer_name: (customer_info && (customer_info.firstName || customer_info.lastName))
-          ? `${customer_info.firstName || ''} ${customer_info.lastName || ''}`.trim()
-          : 'N/A',
-        customer_email: customer_info && customer_info.email ? customer_info.email : null,
-        customer_phone: customer_info && customer_info.phone ? customer_info.phone : null,
-        product_name
-      };
-    });
-
-    connection.release();
-    res.json({ success: true, orders: parsedOrders });
-  } catch (error) {
-    if (connection) connection.release();
-    res.status(500).json({ success: false, message: 'Failed to fetch orders: ' + error.message });
-  }
-});
-
-// Get single order details
-app.get('/api/orders/:orderId', async (req, res) => {
-  let connection;
-  try {
-    const { orderId } = req.params;
-
-    connection = await pool.getConnection();
-    await connection.query("SET NAMES utf8mb4 COLLATE utf8mb4_unicode_ci");
-    await connection.query("SET collation_connection = 'utf8mb4_unicode_ci'");
-
-    const [orders] = await connection.query(`
-      SELECT 
-        o.*,
-        up.first_name,
-        up.last_name,
-        up.phone,
-        up.address as profile_address,
-        up.city as profile_city,
-        up.state as profile_state,
-        up.zip_code as profile_zip,
-        up.country as profile_country
-      FROM orders o
-      LEFT JOIN user_profiles up ON o.user_id = up.user_id
-      WHERE BINARY o.order_id = ?
-    `, [orderId]);
-
-    if (orders.length === 0) {
-      connection.release();
-      return res.status(404).json({
-        success: false,
-        message: 'Order not found'
-      });
-    }
-
-    const order = orders[0];
-
-    // Parse all JSON fields
-    const safeParse = (val) => {
-      try {
-        if (typeof val === 'string' && val.trim()) return JSON.parse(val);
-      } catch (_) { }
-      return val;
-    };
-
-    const parsedOrder = {
-      ...order,
-      customer_info: safeParse(order.customer_info),
-      items: safeParse(order.items),
-      totals: safeParse(order.totals),
-      customization_data: safeParse(order.customization_data),
-      design_files: safeParse(order.design_files),
-      shipping_address: safeParse(order.shipping_address),
-      billing_address: safeParse(order.billing_address)
-    };
-
-    connection.release();
-
-    res.json({
-      success: true,
-      order: parsedOrder
-    });
-
-  } catch (error) {
-    console.error('Error fetching order:', error);
-    if (connection) connection.release();
-    res.status(500).json({
-      success: false,
-      message: 'Failed to fetch order: ' + error.message
-    });
-  }
-});
-
-// Send manual email to customer
-app.post('/api/orders/:orderId/send-email', requireAdminAuth, async (req, res) => {
-  let connection;
-  try {
-    const { orderId } = req.params;
-    connection = await pool.getConnection();
-
-    const [orders] = await connection.query('SELECT customer_info FROM orders WHERE order_id = ?', [orderId]);
-    if (orders.length === 0) {
-      connection.release();
-      return res.status(404).json({ success: false, message: 'Order not found' });
-    }
-
-    const order = orders[0];
-    let customerInfo = order.customer_info;
-    try { customerInfo = typeof customerInfo === 'string' ? JSON.parse(customerInfo) : customerInfo; } catch { }
-
-    connection.release();
-
-    await sendManualNotificationEmail(orderId, customerInfo);
-
-    res.json({ success: true, message: 'Email sent successfully' });
-  } catch (error) {
-    if (connection) connection.release();
-    res.status(500).json({ success: false, message: 'Failed to send email: ' + error.message });
-  }
-});
-
-// Update order status
-app.put('/api/orders/:orderId/status', async (req, res) => {
-  let connection;
-  try {
-    const { orderId } = req.params;
-    const { status, delivered_at, estimated_delivery_date } = req.body;
-
-    if (!status) {
-      return res.status(400).json({
-        success: false,
-        message: 'Status is required'
-      });
-    }
-
-    connection = await pool.getConnection();
-
-    const deliveredValue = (status && String(status).toLowerCase() === 'delivered')
-      ? (delivered_at ? new Date(delivered_at) : new Date())
-      : null;
-    const [result] = await connection.query(
-      'UPDATE orders SET status = ?, delivered_at = ?, estimated_delivery_date = ?, updated_at = NOW() WHERE order_id = ?',
-      [status, deliveredValue, estimated_delivery_date || null, orderId]
-    );
-
-    if (result.affectedRows === 0) {
-      connection.release();
-      return res.status(404).json({
-        success: false,
-        message: 'Order not found'
-      });
-    }
-
-    // Get updated order
-    const [orders] = await connection.query(
-      'SELECT * FROM orders WHERE order_id = ?',
-      [orderId]
-    );
-
-    const order = orders[0];
-
-    // Parse JSON fields
-    const parsedOrder = {
-      ...order,
-      customer_info: typeof order.customer_info === 'string' ?
-        JSON.parse(order.customer_info) : order.customer_info,
-      items: typeof order.items === 'string' ?
-        JSON.parse(order.items) : order.items,
-      totals: typeof order.totals === 'string' ?
-        JSON.parse(order.totals) : order.totals
-    };
-
-    connection.release();
-
-    // Send order status update email
-    try {
-      await sendOrderStatusUpdateEmail(orderId, status, parsedOrder.customer_info, parsedOrder.tracking_number, parsedOrder.estimated_delivery_date);
-    } catch (e) {
-      console.error('Status email error:', e.message || e);
-    }
-
-    res.json({
-      success: true,
-      message: 'Order status updated successfully',
-      order: parsedOrder
-    });
-
-  } catch (error) {
-    console.error('Error updating order status:', error);
-    if (connection) connection.release();
-    res.status(500).json({
-      success: false,
-      message: 'Failed to update order status: ' + error.message
-    });
-  }
-});
-
-// Update estimated delivery date only
-app.put('/api/orders/:orderId/estimated-delivery', requireAdminAuth, async (req, res) => {
-  let connection;
-  try {
-    const { orderId } = req.params;
-    const { estimated_delivery_date } = req.body;
-
-    connection = await pool.getConnection();
-
-    const [result] = await connection.query(
-      'UPDATE orders SET estimated_delivery_date = ?, updated_at = NOW() WHERE order_id = ?',
-      [estimated_delivery_date || null, orderId]
-    );
-
-    if (result.affectedRows === 0) {
-      connection.release();
-      return res.status(404).json({
-        success: false,
-        message: 'Order not found'
-      });
-    }
-
-    // Get updated order
-    const [orders] = await connection.query(
-      'SELECT * FROM orders WHERE order_id = ?',
-      [orderId]
-    );
-
-    const order = orders[0];
-
-    // Parse JSON fields
-    const parsedOrder = {
-      ...order,
-      customer_info: typeof order.customer_info === 'string' ?
-        JSON.parse(order.customer_info) : order.customer_info,
-      items: typeof order.items === 'string' ?
-        JSON.parse(order.items) : order.items,
-      totals: typeof order.totals === 'string' ?
-        JSON.parse(order.totals) : order.totals
-    };
-
-    connection.release();
-
-    // Send estimated delivery update email
-    try {
-      await sendEstimatedDeliveryUpdateEmail(orderId, parsedOrder.customer_info, parsedOrder.estimated_delivery_date);
-    } catch (e) {
-      console.error('Estimated delivery email error:', e.message || e);
-    }
-
-    res.json({
-      success: true,
-      message: 'Estimated delivery date updated successfully',
-      order: parsedOrder
-    });
-
-  } catch (error) {
-    console.error('Error updating estimated delivery date:', error);
-    if (connection) connection.release();
-    res.status(500).json({
-      success: false,
-      message: 'Failed to update estimated delivery date: ' + error.message
-    });
-  }
-});
-
-// Update tracking info
-app.put('/api/orders/:orderId/tracking', async (req, res) => {
-  let connection;
-  try {
-    const { orderId } = req.params;
-    const { tracking_number, shipping_status } = req.body;
-    connection = await pool.getConnection();
-    const [result] = await connection.query(
-      'UPDATE orders SET tracking_number = ?, shipping_status = ?, updated_at = NOW() WHERE order_id = ?',
-      [tracking_number || null, shipping_status || null, orderId]
-    );
-    if (result.affectedRows === 0) {
-      connection.release();
-      return res.status(404).json({ success: false, message: 'Order not found' });
-    }
-    const [orders] = await connection.query('SELECT * FROM orders WHERE order_id = ?', [orderId]);
-    const order = orders[0];
-    let parsed = order;
-    try {
-      parsed = {
-        ...order,
-        customer_info: typeof order.customer_info === 'string' ? JSON.parse(order.customer_info) : order.customer_info,
-        items: typeof order.items === 'string' ? JSON.parse(order.items) : order.items,
-        totals: typeof order.totals === 'string' ? JSON.parse(order.totals) : order.totals
-      };
-
-      // Send tracking update email
-      if (tracking_number || shipping_status) {
-        try {
-          const statusToSend = shipping_status || 'Tracking Updated';
-          await sendOrderStatusUpdateEmail(orderId, statusToSend, parsed.customer_info, tracking_number);
-        } catch (e) {
-          console.error('Tracking email error:', e.message || e);
-        }
-      }
-    } catch { }
-    connection.release();
-    res.json({ success: true, order: parsed });
-  } catch (error) {
-    if (connection) connection.release();
-    res.status(500).json({ success: false, message: 'Failed to update tracking: ' + error.message });
-  }
-});
-
-
-
-// ==================== PRODUCT MANAGEMENT ====================
-
+          const [rows] = await connection.query('SELECT id FROM user_messages WHERE is_read = 0 LIMIT 1');
+              connection.release();
+                  return rows;
+                    } catch (error) {
+                        console.error('Unread message reminder check failed:', error.message);
+                          }
+                          };
+                          
 // Create product endpoint
 app.post('/api/products', requireAdminAuth, async (req, res) => {
   try {
-    console.log('POST /api/products request body:', JSON.stringify(req.body, null, 2));
-    const {
-      name,
-      description,
-      price,
-      discounted_price,
-      categories,
-      stock,
-      moq,
-      material,
-      care,
-      sku,
-      shipping,
-      warranty,
-      bulk_discount,
-      sizes,
-      colors,
-      tags,
-      features,
-      imageUrls,
-      slug,
-      status,
-      featured,
-      thumbnail,
-      attributes,
-      images,
-      metadata,
-      rating,
-      is_customizable,
-      is_preorder,
-      stock_status,
-      customization_type,
-      customization_images,
-      customization_dimensions,
-      discount_ranges
-    } = req.body;
-
+      console.log('POST /api/products request body:', JSON.stringify(req.body, null, 2));
+          const {
+                name,
+                      description,
+                            price,
+                                  discounted_price,
+                                        categories,
+                                              stock,
+                                                    moq,
+                                                          material,
+                                                                care,
+                                                                      sku,
+                                                                            shipping,
+                                                                                  warranty,
+                                                                                        bulk_discount,
+                                                                                              sizes,
+                                                                                                    colors,
+                                                                                                          tags,
+                                                                                                                features,
+                                                                                                                      imageUrls,
+                                                                                                                            slug,
+                                                                                                                                  status,
+                                                                                                                                        featured,
+                                                                                                                                              thumbnail,
+                                                                                                                                                    attributes,
+                                                                                                                                                          images,
+                                                                                                                                                                metadata,
+                                                                                                                                                                      rating,
+                                                                                                                                                                            is_customizable,
+                                                                                                                                                                                  is_preorder,
+                                                                                                                                                                                        stock_status,
+                                                                                                                                                                                              customization_type,
+                                                                                                                                                                                                    customization_images,
+                                                                                                                                                                                                          customization_dimensions,
+                                                                                                                                                                                                                engraving_type,
+                                                                                                                                                                                                                      allow_customer_size_adjustment,
+                                                                                                                                                                                                                            discount_ranges
+                                                                                                                                                                                                                                } = req.body;
+                                                                                                                                                                                                                    
     const validation = validateProductPayload(req.body);
-    if (!validation.valid) {
-      return res.status(400).json({
-        success: false,
-        message: validation.message
-      });
-    }
-
+        if (!validation.valid) {
+              return res.status(400).json({ success: false, message: validation.message });
+                  }
+                  
     const finalPrice = parseFloat(price);
-    const finalDiscountedPrice = discounted_price ? parseFloat(discounted_price) : null;
-
-    // Process sizes
-    const processedSizes = processSizes(sizes);
-
+        const finalDiscountedPrice = discounted_price ? parseFloat(discounted_price) : null;
+            const processedSizes = processSizes(sizes);
+            
     const connection = await pool.getConnection();
-
-    // Check for duplicate SKU
-    const [existingProducts] = await connection.query(
-      'SELECT id FROM products WHERE sku = ?',
-      [sku]
-    );
-
-    if (existingProducts.length > 0) {
-      connection.release();
-      return res.status(400).json({ success: false, message: 'SKU already exists' });
-    }
-
-    const baseSlug = slugify(slug || name);
-    const uniqueSlug = await ensureUniqueSlug(connection, baseSlug);
+        const baseSlug = slugify(slug || name);
+            const uniqueSlug = await ensureUniqueSlug(connection, baseSlug);
+                const finalSku = await ensureUniqueSKU(connection, sku);
+                
     const imageArray = Array.isArray(images) ? images : (Array.isArray(imageUrls) ? imageUrls : []);
-    const thumb = thumbnail || (imageArray[0] || null);
-
-    // Auto-generate SEO fields if not provided
+        const thumb = thumbnail || (imageArray[0] || null);
+        
     const seo = generateProductSEO(name, description, finalPrice, imageArray);
-    const finalSeoTitle = req.body.seo_title || seo.seo_title;
-    const finalSeoDescription = req.body.seo_description || seo.seo_description;
-    const finalSeoKeywords = req.body.seo_keywords || seo.seo_keywords;
-    const finalSchemaJson = req.body.schema_json ? JSON.stringify(req.body.schema_json) : JSON.stringify(seo.schema_json);
-
+        const finalSeoTitle = req.body.seo_title ; seo.seo_title;
+            const finalSeoDescription = req.body.seo_description ; seo.seo_description;
+                const finalSeoKeywords = req.body.seo_keywords ; seo.seo_keywords;
+                    const finalSchemaJson = req.body.schema_json ? JSON.stringify(req.body.schema_json) : JSON.stringify(seo.schema_json);
+                    
     const metadataPayload = metadata && typeof metadata === 'object' ? metadata : {};
-    const freeShipping = isFreeShippingEnabled(metadataPayload.free_shipping ?? req.body.free_shipping);
-    const freeShippingMinAmount = freeShipping
-      ? parseFreeShippingMinAmount(metadataPayload.free_shipping_min_amount ?? req.body.free_shipping_min_amount)
-      : null;
-
+        const freeShipping = isFreeShippingEnabled(metadataPayload.free_shipping ?? req.body.free_shipping);
+            const freeShippingMinAmount = freeShipping
+                  ? parseFreeShippingMinAmount(metadataPayload.free_shipping_min_amount ?? req.body.free_shipping_min_amount)
+                        : null;
+                        
     if (freeShipping && freeShippingMinAmount === null) {
-      connection.release();
-      return res.status(400).json({ success: false, message: 'Please provide a valid free shipping minimum amount.' });
-    }
-
-    // Insert product into database
+          connection.release();
+                return res.status(400).json({ success: false, message: 'Please provide a valid free shipping minimum amount.' });
+                    }
+                    
     const attributesJson = JSON.stringify({ material, sizes: processedSizes, colors });
-    const imagesJson = JSON.stringify(imageArray);
-    const metadataJson = JSON.stringify({
-      tags: Array.isArray(tags) ? tags : (Array.isArray(metadataPayload.tags) ? metadataPayload.tags : []),
-      features: Array.isArray(features) ? features : (Array.isArray(metadataPayload.features) ? metadataPayload.features : []),
-      moq: moq ?? metadataPayload.moq ?? 1,
-      shipping: shipping ?? metadataPayload.shipping ?? '',
-      warranty: warranty ?? metadataPayload.warranty ?? '',
-      bulk_discount: bulk_discount ?? metadataPayload.bulk_discount ?? '',
-      free_shipping: freeShipping,
-      free_shipping_min_amount: freeShippingMinAmount
-    });
-
-    // Debug: log customization_mode for incoming create
+        const imagesJson = JSON.stringify(imageArray);
+            const metadataJson = JSON.stringify({
+                  tags: Array.isArray(tags) ? tags : (Array.isArray(metadataPayload.tags) ? metadataPayload.tags : []),
+                        features: Array.isArray(features) ? features : (Array.isArray(metadataPayload.features) ? metadataPayload.features : []),
+                              moq: moq ?? metadataPayload.moq ?? 1,
+                                    shipping: shipping ?? metadataPayload.shipping ?? '',
+                                          warranty: warranty ?? metadataPayload.warranty ?? '',
+                                                bulk_discount: bulk_discount ?? metadataPayload.bulk_discount ?? '',
+                                                      free_shipping: freeShipping,
+                                                            free_shipping_min_amount: freeShippingMinAmount
+                                                                });
+                                                                
     console.log('CREATE product - customization_mode:', req.body.customization_mode);
+    
     const [result] = await connection.query(
-      `INSERT INTO products (
-        product_name,
-        product_description,
-        price,
-        discounted_price,
-        category,
-        stock,
-        moq,
-        material,
-        care_instructions,
-        sku,
-        shipping_info,
-        warranty,
-        bulk_discount,
-        sizes,
-        colors,
-        tags,
-        features,
-        slug,
-        status,
-        featured,
-        thumbnail,
-        attributes,
-        images,
-        metadata,
-        rating,
-        is_customizable,
-        is_preorder,
-        stock_status,
-        seo_title,
-        seo_description,
-        seo_keywords,
-        schema_json,
-        customization_type,
-        customization_mode,
-        customization_images,
-        customization_dimensions
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      [
-        name,
-        description,
-        finalPrice,
-        finalDiscountedPrice,
-        JSON.stringify(categories),
-        (is_preorder === true || is_preorder === 1 || is_preorder === 'true' || stock_status === 'Pre-order') ? 0 : parseInt(stock),
-        parseInt(moq) || 1,
-        material,
-        care,
-        sku,
-        shipping,
-        warranty,
-        bulk_discount,
-        JSON.stringify(processedSizes),
-        JSON.stringify(colors),
-        JSON.stringify(tags),
-        JSON.stringify(features),
-        uniqueSlug,
-        status || 'active',
-        featured ? 1 : 0,
-        thumb,
-        attributesJson,
-        imagesJson,
-        metadataJson,
-        rating || 0,
-        is_customizable ? 1 : 0,
-        (is_preorder === true || is_preorder === 1 || is_preorder === 'true' || stock_status === 'Pre-order') ? 1 : 0,
-        stock_status || (is_preorder === true || is_preorder === 1 || is_preorder === 'true' ? 'Pre-order' : 'In Stock'),
-        finalSeoTitle,
-        finalSeoDescription,
-        finalSeoKeywords,
-        finalSchemaJson,
-        customization_type || 'Apparels',
-        req.body.customization_mode || null,
-        customization_images ? JSON.stringify(customization_images) : null,
-        customization_dimensions ? JSON.stringify(customization_dimensions) : null
-      ]
-    );
+          `INSERT INTO products (
+                  product_name,
+                          product_description,
+                                  price,
+                                          discounted_price,
+                                                  category,
+                                                          stock,
+                                                                  moq,
+                                                                          material,
+                                                                                  care_instructions,
+                                                                                          sku,
+                                                                                                  shipping_info,
+                                                                                                          warranty,
+                                                                                                                  bulk_discount,
+                                                                                                                          sizes,
+                                                                                                                                  colors,
+                                                                                                                                          tags,
+                                                                                                                                                  features,
+                                                                                                                                                          slug,
+                                                                                                                                                                  status,
+                                                                                                                                                                          featured,
+                                                                                                                                                                                  thumbnail,
+                                                                                                                                                                                          attributes,
+                                                                                                                                                                                                  images,
+                                                                                                                                                                                                          metadata,
+                                                                                                                                                                                                                  rating,
+                                                                                                                                                                                                                          is_customizable,
+                                                                                                                                                                                                                                  is_preorder,
+                                                                                                                                                                                                                                          stock_status,
+                                                                                                                                                                                                                                                  seo_title,
+                                                                                                                                                                                                                                                          seo_description,
+                                                                                                                                                                                                                                                                  seo_keywords,
+                                                                                                                                                                                                                                                                          schema_json,
+                                                                                                                                                                                                                                                                                  customization_type,
+                                                                                                                                                                                                                                                                                          customization_mode,
+                                                                                                                                                                                                                                                                                                  customization_images,
+                                                                                                                                                                                                                                                                                                          customization_dimensions,
+                                                                                                                                                                                                                                                                                                                  engraving_type,
+                                                                                                                                                                                                                                                                                                                          allow_customer_size_adjustment
+                                                                                                                                                                                                                                                                                                                                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)` ,
+                                                                                                                                                                                                                                                                                                                      [
+                                                                                                                                                                                                                                                                                                                              name,
+                                                                                                                                                                                                                                                                                                                                      description,
+                                                                                                                                                                                                                                                                                                                                              finalPrice,
+                                                                                                                                                                                                                                                                                                                                                      finalDiscountedPrice,
+                                                                                                                                                                                                                                                                                                                                                              JSON.stringify(categories),
+                                                                                                                                                                                                                                                                                                                                                                      (is_preorder === true || is_preorder === 1 || is_preorder === 'true' || stock_status === 'Pre-order') ? 0 : parseInt(stock),
+                                                                                                                                                                                                                                                                                                                                                                              parseInt(moq) || 1,
+                                                                                                                                                                                                                                                                                                                                                                                      material,
+                                                                                                                                                                                                                                                                                                                                                                                              care,
+                                                                                                                                                                                                                                                                                                                                                                                                      finalSku,
+                                                                                                                                                                                                                                                                                                                                                                                                              shipping,
+                                                                                                                                                                                                                                                                                                                                                                                                                      warranty,
+                                                                                                                                                                                                                                                                                                                                                                                                                              bulk_discount,
+                                                                                                                                                                                                                                                                                                                                                                                                                                      JSON.stringify(processedSizes),
+                                                                                                                                                                                                                                                                                                                                                                                                                                              JSON.stringify(colors),
+                                                                                                                                                                                                                                                                                                                                                                                                                                                      JSON.stringify(tags),
+                                                                                                                                                                                                                                                                                                                                                                                                                                                              JSON.stringify(features),
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                      uniqueSlug,
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                              status || 'active',
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      featured ? 1 : 0,
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              thumb,
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      attributesJson,
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              imagesJson,
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      metadataJson,
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              rating || 0,
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      is_customizable ? 1 : 0,
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              (is_preorder === true || is_preorder === 1 || is_preorder === 'true' || stock_status === 'Pre-order') ? 1 : 0,
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      stock_status || (is_preorder === true || is_preorder === 1 || is_preorder === 'true' ? 'Pre-order' : 'In Stock'),
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              finalSeoTitle,
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      finalSeoDescription,
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              finalSeoKeywords,
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      finalSchemaJson,
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              customization_type || 'Apparels',
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      req.body.customization_mode || null,
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              customization_images ? JSON.stringify(customization_images) : null,
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      customization_dimensions ? JSON.stringify(customization_dimensions) : null,
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              engraving_type || 'both',
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      allow_customer_size_adjustment ? 1 : 0
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            ]
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                );
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                
     const variants = Array.isArray(req.body.variants) ? req.body.variants : [];
-    for (const v of variants) {
-      const qty = v && v.quantity != null ? parseInt(v.quantity) : 0;
-      await connection.query(
-        'INSERT INTO product_variants (product_id, color, size, quantity) VALUES (?, ?, ?, ?)',
-        [result.insertId, v && v.color ? String(v.color) : null, v && v.size ? String(v.size) : null, isNaN(qty) ? 0 : qty]
-      );
-    }
-    // Save discount ranges
+        for (const v of variants) {
+              const qty = v.quantity != null ? parseInt(v.quantity) : 0;
+                    await connection.query(
+                            'INSERT INTO product_variants (product_id, color, size, quantity) VALUES (?, ?, ?, ?)',
+                                    [result.insertId, v.color ? String(v.color) : null, v.size ? String(v.size) : null, isNaN(qty) ? 0 : qty]
+                                          );
+                                              }
+                                              
     const discountRanges = Array.isArray(discount_ranges) ? discount_ranges : [];
-    for (const range of discountRanges) {
-      const minQty = Number(range.min_quantity || range.min_qty || 2);
-      const maxQty = range.max_quantity !== undefined ? Number(range.max_quantity) : (range.max_qty !== undefined ? Number(range.max_qty) : null);
-      const discountPercent = Number(range.discount_percentage || range.discount_percent || 0);
-      const discPrice = range.discounted_price !== undefined ? Number(range.discounted_price) : null;
+        for (const range of discountRanges) {
+              const minQty = Number(range.min_quantity ?? range.min_qty ?? 2);
+                    const maxQty = range.max_quantity !== undefined ? Number(range.max_quantity) : (range.max_qty !== undefined ? Number(range.max_qty) : null);
+                          const discountPercent = Number(range.discount_percentage ?? range.discount_percent ?? 0);
+                                const discPrice = range.discounted_price !== undefined ? Number(range.discounted_price) : null;
+                                      await connection.query(
+                                              `INSERT INTO quantity_discount_ranges
+                                                       (product_id, min_quantity, max_quantity, discount_percentage, discounted_price)
+                                                                VALUES (?, ?, ?, ?, ?)`,
+                                                                        [result.insertId, minQty, maxQty !== null ? maxQty : null, discountPercent, discPrice]
+                                                                              );
+                                                                                  }
+
+    const productVariations = Array.isArray(req.body.product_variations) ? req.body.product_variations : [];
+    for (const pv of productVariations) {
+      if (!pv || !pv.variation_name || !pv.option_name) continue;
+      const varPrice = pv.price != null && pv.price !== '' ? Number(pv.price) : null;
+      const varImage = pv.image_url ? String(pv.image_url) : null;
+      const varVisible = pv.is_visible === false || pv.is_visible === 0 ? 0 : 1;
+      const varSort = pv.sort_order != null ? parseInt(pv.sort_order) : 0;
       await connection.query(
-        `INSERT INTO quantity_discount_ranges 
-         (product_id, min_quantity, max_quantity, discount_percentage, discounted_price) 
-         VALUES (?, ?, ?, ?, ?)`,
-        [result.insertId, minQty, maxQty !== null ? maxQty : null, discountPercent, discPrice]
+        `INSERT INTO product_variations
+         (product_id, variation_name, option_name, price, image_url, is_visible, sort_order)
+         VALUES (?, ?, ?, ?, ?, ?, ?)
+         ON DUPLICATE KEY UPDATE
+           price = VALUES(price),
+           image_url = VALUES(image_url),
+           is_visible = VALUES(is_visible),
+           sort_order = VALUES(sort_order)`,
+        [result.insertId, String(pv.variation_name), String(pv.option_name),
+         varPrice, varImage, varVisible, varSort]
       );
     }
+                                                                                  
     connection.release();
-
+    
     res.json({
-      success: true,
-      message: 'Product created successfully',
-      productId: result.insertId
-    });
-
-    // Auto-regenerate sitemap when a new product is added
+          success: true,
+                message: 'Product created successfully',
+                      productId: result.insertId
+                          });
+                          
     regenerateSitemap().catch(err => console.error('Sitemap regeneration failed after product creation:', err));
-  } catch (error) {
-    console.error('Product creation error:', error);
-    res.status(500).json({
-      success: false,
-      message: 'Failed to create product',
-      error: error.message
-    });
-  }
-});
-
+      } catch (error) {
+          console.error('Product creation error:', error);
+              res.status(500).json({
+                    success: false,
+                          message: 'Failed to create product',
+                                error: error.message
+                                    });
+                                      }
+                                      });
+                                      
 // Update product endpoint
 app.put('/api/products/:id', requireAdminAuth, async (req, res) => {
   let connection;
@@ -8655,12 +5168,16 @@ app.put('/api/products/:id', requireAdminAuth, async (req, res) => {
       features,
       imageUrls,
       imagesToDelete = [],
+      status,
+      featured,
       is_customizable,
       is_preorder,
       stock_status,
       customization_type,
       customization_images,
       customization_dimensions,
+      engraving_type,
+      allow_customer_size_adjustment,
       discount_ranges
     } = req.body;
 
@@ -8708,7 +5225,7 @@ app.put('/api/products/:id', requireAdminAuth, async (req, res) => {
 
     // Get current product data
     const [products] = await connection.query(
-      'SELECT sku FROM products WHERE id = ?',
+      'SELECT sku, status, featured FROM products WHERE id = ?',
       [productId]
     );
 
@@ -8719,6 +5236,8 @@ app.put('/api/products/:id', requireAdminAuth, async (req, res) => {
     }
 
     const currentSku = products[0].sku;
+    const currentStatus = products[0].status;
+    const currentFeatured = products[0].featured;
 
     // Check if SKU is being changed to one that already exists
     if (sku !== currentSku) {
@@ -8807,6 +5326,8 @@ app.put('/api/products/:id', requireAdminAuth, async (req, res) => {
         customization_mode = ?,
         customization_images = ?,
         customization_dimensions = ?,
+        engraving_type = ?,
+        allow_customer_size_adjustment = ?,
         updated_at = NOW()
       WHERE id = ?`,
       [
@@ -8828,8 +5349,8 @@ app.put('/api/products/:id', requireAdminAuth, async (req, res) => {
         JSON.stringify(tags),
         JSON.stringify(features),
         uniqueSlug,
-        'active',
-        0,
+        status ?? currentStatus ?? 'active',
+        typeof featured !== 'undefined' ? (featured ? 1 : 0) : (currentFeatured ? 1 : 0),
         (imageUrls[0] || null),
         attributesJson,
         imagesJson,
@@ -8846,6 +5367,8 @@ app.put('/api/products/:id', requireAdminAuth, async (req, res) => {
         req.body.customization_mode || null,
         customization_images ? JSON.stringify(customization_images) : null,
         customization_dimensions ? JSON.stringify(customization_dimensions) : null,
+        engraving_type || 'both',
+        allow_customer_size_adjustment ? 1 : 0,
         productId
       ]
     );
@@ -8874,6 +5397,23 @@ app.put('/api/products/:id', requireAdminAuth, async (req, res) => {
          (product_id, min_quantity, max_quantity, discount_percentage, discounted_price) 
          VALUES (?, ?, ?, ?, ?)`,
         [productId, minQty, maxQty !== null ? maxQty : null, discountPercent, discPrice]
+      );
+    }
+
+    const productVariations = Array.isArray(req.body.product_variations) ? req.body.product_variations : [];
+    await connection.query('DELETE FROM product_variations WHERE product_id = ?', [productId]);
+    for (const pv of productVariations) {
+      if (!pv || !pv.variation_name || !pv.option_name) continue;
+      const varPrice = pv.price != null && pv.price !== '' ? Number(pv.price) : null;
+      const varImage = pv.image_url ? String(pv.image_url) : null;
+      const varVisible = pv.is_visible === false || pv.is_visible === 0 ? 0 : 1;
+      const varSort = pv.sort_order != null ? parseInt(pv.sort_order) : 0;
+      await connection.query(
+        `INSERT INTO product_variations
+         (product_id, variation_name, option_name, price, image_url, is_visible, sort_order)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`,
+        [productId, String(pv.variation_name), String(pv.option_name),
+         varPrice, varImage, varVisible, varSort]
       );
     }
 
@@ -8908,44 +5448,41 @@ app.put('/api/products/:id/status', requireAdminAuth, async (req, res) => {
     if (!['active', 'inactive'].includes(normalizedStatus)) {
       return res.status(400).json({
         success: false,
-        message: 'Invalid product status'
+        message: 'Invalid product status. Use active or inactive.'
       });
     }
 
     connection = await pool.getConnection();
-
-    const [existingProducts] = await connection.query(
-      'SELECT id, status FROM products WHERE id = ? LIMIT 1',
+    const [products] = await connection.query(
+      'SELECT id, product_name FROM products WHERE id = ? LIMIT 1',
       [productId]
     );
 
-    if (existingProducts.length === 0) {
+    if (products.length === 0) {
       connection.release();
-      return res.status(404).json({
-        success: false,
-        message: 'Product not found'
-      });
+      return res.status(404).json({ success: false, message: 'Product not found' });
     }
 
     await connection.query(
       'UPDATE products SET status = ?, updated_at = NOW() WHERE id = ?',
       [normalizedStatus, productId]
     );
-
     connection.release();
+    connection = null;
 
     res.json({
       success: true,
       message: `Product ${normalizedStatus === 'active' ? 'activated' : 'deactivated'} successfully`,
       product: {
         id: Number(productId),
+        product_name: products[0].product_name,
         status: normalizedStatus
       }
     });
 
     regenerateSitemap().catch(err => console.error('Sitemap regeneration failed after product status update:', err));
   } catch (error) {
-    try { if (connection) connection.release(); } catch { }
+    try { if (connection) connection.release(); } catch {}
     console.error('Product status update error:', error);
     res.status(500).json({
       success: false,
@@ -8957,16 +5494,24 @@ app.put('/api/products/:id/status', requireAdminAuth, async (req, res) => {
 
 // Get single product endpoint
 app.get('/api/products/:id', async (req, res) => {
+  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+  res.setHeader('Pragma', 'no-cache');
+  res.setHeader('Expires', '0');
+  res.setHeader('Surrogate-Control', 'no-store');
   try {
     const productId = req.params.id;
+    const canViewInactive = hasAdminSession(req);
 
     const connection = await pool.getConnection();
     const [products] = await connection.query(
-      'SELECT * FROM products WHERE id = ?',
+      `SELECT * FROM products
+       WHERE id = ?
+       ${canViewInactive ? '' : 'AND (status = "active" OR status IS NULL)'}`,
       [productId]
     );
 
     if (products.length === 0) {
+      connection.release();
       return res.status(404).json({ error: 'Product not found' });
     }
 
@@ -9043,6 +5588,9 @@ app.get('/api/products/:id', async (req, res) => {
       customization_images: product.customization_images ? (typeof product.customization_images === 'string' ? JSON.parse(product.customization_images) : product.customization_images) : null,
       customization_dimensions: product.customization_dimensions ? (typeof product.customization_dimensions === 'string' ? JSON.parse(product.customization_dimensions) : product.customization_dimensions) : null,
       customization_mode: product.customization_mode || null,
+      engraving_type: product.engraving_type || 'both',
+      allow_customer_size_adjustment: product.allow_customer_size_adjustment ? 1 : 0,
+      personalization_input_type: product.personalization_input_type || null,
       seo_title: product.seo_title,
       seo_description: product.seo_description,
       seo_keywords: product.seo_keywords,
@@ -9058,6 +5606,43 @@ app.get('/api/products/:id', async (req, res) => {
       [productId]
     );
     parsedProduct.variants = Array.isArray(variants) ? variants.map(v => ({ color: v.color, size: v.size, quantity: Number(v.quantity || 0) })) : [];
+
+    const [prodVariations] = await connection.query(
+      'SELECT id, variation_name, option_name, price, image_url, is_visible, sort_order FROM product_variations WHERE product_id = ? ORDER BY sort_order ASC, id ASC',
+      [productId]
+    );
+    const customVariations = Array.isArray(prodVariations) ? prodVariations.map(v => ({
+      id: v.id,
+      variation_name: v.variation_name,
+      option_name: v.option_name,
+      price: v.price != null ? Number(v.price) : null,
+      image_url: v.image_url,
+      is_visible: v.is_visible ? 1 : 0,
+      sort_order: Number(v.sort_order || 0)
+    })) : [];
+    parsedProduct.product_variations = customVariations;
+
+    const visibleWithPrice = customVariations.filter(v => v.is_visible && v.price != null);
+    if (visibleWithPrice.length > 0) {
+      const pricesFromVars = visibleWithPrice.map(v => Number(v.price));
+      const dynMin = Math.min(...pricesFromVars);
+      const dynMax = Math.max(...pricesFromVars);
+      const basePrice = Number(product.price || 0);
+      parsedProduct.min_price = Math.min(
+        priceRange && priceRange.min != null ? Number(priceRange.min) : basePrice,
+        product.discounted_price ? Number(product.discounted_price) : basePrice,
+        dynMin
+      );
+      parsedProduct.max_price = Math.max(
+        priceRange && priceRange.max != null ? Number(priceRange.max) : basePrice,
+        basePrice,
+        dynMax
+      );
+      parsedProduct.has_custom_variations = 1;
+    } else {
+      parsedProduct.has_custom_variations = customVariations.length > 0 ? 1 : 0;
+    }
+
     connection.release();
     res.json(parsedProduct);
   } catch (error) {
@@ -9068,17 +5653,21 @@ app.get('/api/products/:id', async (req, res) => {
 
 // Get all products endpoint
 app.get('/api/products', async (req, res) => {
+  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+  res.setHeader('Pragma', 'no-cache');
+  res.setHeader('Expires', '0');
+  res.setHeader('Surrogate-Control', 'no-store');
   try {
+    const canViewInactive = req.query.includeInactive === 'true' && hasAdminSession(req);
+    const requestedLimit = parseInt(req.query.limit, 10);
+    const hasLimit = Number.isInteger(requestedLimit) && requestedLimit > 0;
     const connection = await pool.getConnection();
-    const includeInactive = String(req.query.includeInactive || '').toLowerCase() === 'true';
-    const limitValue = Number.parseInt(req.query.limit, 10);
-    const hasLimit = Number.isInteger(limitValue) && limitValue > 0;
-    const productsQuery = includeInactive
-      ? `SELECT * FROM products ORDER BY created_at DESC${hasLimit ? ' LIMIT ?' : ''}`
-      : `SELECT * FROM products WHERE status = 'active' ORDER BY created_at DESC${hasLimit ? ' LIMIT ?' : ''}`;
     const [products] = await connection.query(
-      productsQuery,
-      hasLimit ? [limitValue] : []
+      `SELECT * FROM products
+       ${canViewInactive ? '' : 'WHERE status = "active" OR status IS NULL'}
+       ORDER BY created_at DESC
+       ${hasLimit ? 'LIMIT ?' : ''}`,
+      hasLimit ? [requestedLimit] : []
     );
     const [summaries] = await connection.query(
       'SELECT product_id, ROUND(AVG(rating),1) AS avg_rating, COUNT(*) AS review_count FROM user_reviews WHERE is_approved = 1 GROUP BY product_id'
@@ -9104,6 +5693,30 @@ app.get('/api/products', async (req, res) => {
       }
     }
 
+    const variationMap = new Map();
+    if (products.length > 0) {
+      const productIds = products.map(p => p.id);
+      const placeholders = productIds.map(() => '?').join(',');
+      const [variationRows] = await pool.query(
+        `SELECT id, product_id, variation_name, option_name, price, image_url, is_visible, sort_order
+         FROM product_variations WHERE product_id IN (${placeholders})`,
+        productIds
+      );
+      for (const vr of variationRows) {
+        const pid = Number(vr.product_id);
+        if (!variationMap.has(pid)) variationMap.set(pid, []);
+        variationMap.get(pid).push({
+          id: vr.id,
+          variation_name: vr.variation_name,
+          option_name: vr.option_name,
+          price: vr.price != null ? Number(vr.price) : null,
+          image_url: vr.image_url,
+          is_visible: vr.is_visible ? 1 : 0,
+          sort_order: Number(vr.sort_order || 0)
+        });
+      }
+    }
+
     const parsedProducts = products.map(product => {
       // Parse categories
       let categories;
@@ -9122,6 +5735,20 @@ app.get('/api/products', async (req, res) => {
 
       const sum = summaryMap.get(Number(product.id)) || { rating: null, review_count: 0 };
       const sitemapPath = sitemapMap.get(Number(product.id)) || null;
+      const productVariations = variationMap.get(Number(product.id)) || [];
+      const hasCustomVariations = productVariations.length > 0 ? 1 : 0;
+
+      let baseMin = priceRange && priceRange.min != null ? Number(priceRange.min) : (product.discounted_price || product.price);
+      let baseMax = priceRange && priceRange.max != null ? Number(priceRange.max) : product.price;
+      if (hasCustomVariations) {
+        const visiblePriced = productVariations.filter(v => v.is_visible && v.price != null && !isNaN(v.price));
+        if (visiblePriced.length > 0) {
+          const dynMin = Math.min(...visiblePriced.map(v => Number(v.price)));
+          const dynMax = Math.max(...visiblePriced.map(v => Number(v.price)));
+          baseMin = Math.min(Number(baseMin), dynMin);
+          baseMax = Math.max(Number(baseMax), dynMax);
+        }
+      }
 
       return {
         id: product.id,
@@ -9137,8 +5764,10 @@ app.get('/api/products', async (req, res) => {
         metadata: meta,
         tags: JSON.parse(product.tags || '[]'),
         features: JSON.parse(product.features || '[]'),
-        min_price: priceRange && priceRange.min != null ? Number(priceRange.min) : (product.discounted_price || product.price),
-        max_price: priceRange && priceRange.max != null ? Number(priceRange.max) : product.price,
+        min_price: baseMin,
+        max_price: baseMax,
+        product_variations: productVariations,
+        has_custom_variations: hasCustomVariations,
         slug: product.slug,
         sitemap_path: sitemapPath,
         status: product.status,
@@ -9157,6 +5786,8 @@ app.get('/api/products', async (req, res) => {
         free_shipping: isFreeShippingEnabled(meta?.free_shipping),
         free_shipping_min_amount: freeShippingMinAmount,
         customization_mode: product.customization_mode || null,
+        engraving_type: product.engraving_type || 'both',
+        allow_customer_size_adjustment: product.allow_customer_size_adjustment ? 1 : 0,
         created_at: product.created_at,
         updated_at: product.updated_at,
         rating: sum.rating,
@@ -9651,15 +6282,22 @@ app.delete('/api/products/:id/images', requireAdminAuth, async (req, res) => {
 
 // Get related products
 app.get('/api/products/:id/related', async (req, res) => {
+  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+  res.setHeader('Pragma', 'no-cache');
+  res.setHeader('Expires', '0');
+  res.setHeader('Surrogate-Control', 'no-store');
   try {
     const productId = req.params.id;
     const limit = parseInt(req.query.limit) || 4;
+    const canViewInactive = hasAdminSession(req);
 
     const connection = await pool.getConnection();
 
     // First get the product's categories
     const [products] = await connection.query(
-      'SELECT category FROM products WHERE id = ?',
+      `SELECT category FROM products
+       WHERE id = ?
+       ${canViewInactive ? '' : 'AND (status = "active" OR status IS NULL)'}`,
       [productId]
     );
 
@@ -9684,6 +6322,7 @@ app.get('/api/products/:id/related', async (req, res) => {
       `SELECT id, product_name, price, min_price, max_price, discounted_price, images 
        FROM products 
        WHERE id != ? 
+       ${canViewInactive ? '' : 'AND (status = "active" OR status IS NULL)'}
        AND JSON_OVERLAPS(category, ?)
        LIMIT ?`,
       [productId, JSON.stringify(categories), limit]
@@ -9717,9 +6356,12 @@ app.get('/share/products/:id/:slug?', async (req, res) => {
   try {
     const { id } = req.params;
     const { img: imgParam } = req.query;
-
+    
     connection = await pool.getConnection();
-    const [rows] = await connection.query('SELECT * FROM products WHERE id = ? LIMIT 1', [id]);
+    const [rows] = await connection.query(
+      'SELECT * FROM products WHERE id = ? AND (status = "active" OR status IS NULL) LIMIT 1',
+      [id]
+    );
     if (!rows || rows.length === 0) {
       connection.release();
       res.status(404).send('<!doctype html><html><head><meta charset="utf-8"><title>Product Not Found</title></head><body>Product not found</body></html>');
@@ -9733,7 +6375,7 @@ app.get('/share/products/:id/:slug?', async (req, res) => {
     connection = null;
 
     const photos = productSocialSeo.parseProductPhotos(p);
-
+    
     // Better image selection for sharing
     let imgIdx = 0;
     if (imgParam) {
@@ -9742,10 +6384,10 @@ app.get('/share/products/:id/:slug?', async (req, res) => {
         imgIdx = parsed;
       }
     }
-
+    
     // Use the new image function
     const firstImage = productSocialSeo.getImageUrlForSharing(photos[imgIdx], 1200, 630);
-
+    
     const canonicalPath = productSocialSeo.buildCanonicalProductPath(p, sitemapPath, id);
     const canonicalUrl = `${siteBase}${canonicalPath}`;
     const meta = productSocialSeo.buildProductSocialMetaTags(p, { canonicalUrl, imageUrl: firstImage });
@@ -9788,14 +6430,14 @@ app.get('/share/products/:id/:slug?', async (req, res) => {
     const schemaScripts = `
       <script type="application/ld+json">${JSON.stringify(jsonLd)}</script>
       <script type="application/ld+json">${JSON.stringify({
-      '@context': 'https://schema.org',
-      '@type': 'BreadcrumbList',
-      itemListElement: [
-        { '@type': 'ListItem', position: 1, name: 'Home', item: siteBase },
-        { '@type': 'ListItem', position: 2, name: String(p.category || 'Products') || 'Products', item: `${siteBase}/` },
-        { '@type': 'ListItem', position: 3, name: name, item: canonicalUrl }
-      ]
-    })}</script>
+        '@context': 'https://schema.org',
+        '@type': 'BreadcrumbList',
+        itemListElement: [
+          { '@type': 'ListItem', position: 1, name: 'Home', item: siteBase },
+          { '@type': 'ListItem', position: 2, name: String(p.category || 'Products') || 'Products', item: `${siteBase}/` },
+          { '@type': 'ListItem', position: 3, name: name, item: canonicalUrl }
+        ]
+      })}</script>
     `;
 
     const html = `<!doctype html><html lang="en"><head>
@@ -9819,10 +6461,20 @@ app.get('/share/products/:id/:slug?', async (req, res) => {
 });
 
 app.get('/api/products/slug/:slug', async (req, res) => {
+  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+  res.setHeader('Pragma', 'no-cache');
+  res.setHeader('Expires', '0');
+  res.setHeader('Surrogate-Control', 'no-store');
   try {
     const { slug } = req.params;
+    const canViewInactive = hasAdminSession(req);
     const connection = await pool.getConnection();
-    const [products] = await connection.query('SELECT * FROM products WHERE slug = ?', [slug]);
+    const [products] = await connection.query(
+      `SELECT * FROM products
+       WHERE slug = ?
+       ${canViewInactive ? '' : 'AND (status = "active" OR status IS NULL)'}`,
+      [slug]
+    );
     connection.release();
     if (!products.length) {
       return res.status(404).json({ error: 'Product not found' });
@@ -9881,6 +6533,10 @@ app.get('/api/products/slug/:slug', async (req, res) => {
 });
 
 app.get('/api/products/featured', async (req, res) => {
+  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+  res.setHeader('Pragma', 'no-cache');
+  res.setHeader('Expires', '0');
+  res.setHeader('Surrogate-Control', 'no-store');
   try {
     const limit = parseInt(req.query.limit) || 8;
     const connection = await pool.getConnection();
@@ -9939,12 +6595,12 @@ app.get('/api/products/:productId/discount-ranges', async (req, res) => {
   try {
     const { productId } = req.params;
     connection = await pool.getConnection();
-
+    
     const [rows] = await connection.query(
       'SELECT * FROM quantity_discount_ranges WHERE product_id = ? ORDER BY min_quantity ASC',
       [productId]
     );
-
+    
     connection.release();
     res.json({ success: true, data: rows });
   } catch (error) {
@@ -9961,31 +6617,31 @@ app.post('/api/products/:productId/discount-ranges', requireAdminAuth, async (re
     const { productId } = req.params;
     console.log('POST /discount-ranges req.body:', req.body);
     const { min_quantity, max_quantity, discount_percentage, discounted_price } = req.body;
-
+    
     if (min_quantity === undefined || min_quantity === null || min_quantity < 1) {
       return res.status(400).json({ success: false, message: 'Minimum quantity is required and must be at least 1' });
     }
-
+    
     if ((discount_percentage === undefined || discount_percentage === null) && (discounted_price === undefined || discounted_price === null)) {
       return res.status(400).json({ success: false, message: 'Either discount percentage or discounted price is required' });
     }
-
+    
     connection = await pool.getConnection();
-
+    
     // Check if product exists
     const [product] = await connection.query('SELECT id FROM products WHERE id = ?', [productId]);
     if (product.length === 0) {
       connection.release();
       return res.status(404).json({ success: false, message: 'Product not found' });
     }
-
+    
     const [result] = await connection.query(
       `INSERT INTO quantity_discount_ranges 
        (product_id, min_quantity, max_quantity, discount_percentage, discounted_price) 
        VALUES (?, ?, ?, ?, ?)`,
       [productId, min_quantity, max_quantity || null, discount_percentage || 0, discounted_price || null]
     );
-
+    
     connection.release();
     res.json({ success: true, message: 'Discount range added successfully', id: result.insertId });
   } catch (error) {
@@ -10001,21 +6657,21 @@ app.put('/api/products/:productId/discount-ranges/:id', requireAdminAuth, async 
   try {
     const { productId, id } = req.params;
     const { min_quantity, max_quantity, discount_percentage, discounted_price } = req.body;
-
+    
     connection = await pool.getConnection();
-
+    
     const [result] = await connection.query(
       `UPDATE quantity_discount_ranges 
        SET min_quantity = ?, max_quantity = ?, discount_percentage = ?, discounted_price = ?, updated_at = NOW()
        WHERE id = ? AND product_id = ?`,
       [min_quantity, max_quantity || null, discount_percentage || 0, discounted_price || null, id, productId]
     );
-
+    
     if (result.affectedRows === 0) {
       connection.release();
       return res.status(404).json({ success: false, message: 'Discount range not found' });
     }
-
+    
     connection.release();
     res.json({ success: true, message: 'Discount range updated successfully' });
   } catch (error) {
@@ -10031,17 +6687,17 @@ app.delete('/api/products/:productId/discount-ranges/:id', requireAdminAuth, asy
   try {
     const { productId, id } = req.params;
     connection = await pool.getConnection();
-
+    
     const [result] = await connection.query(
       'DELETE FROM quantity_discount_ranges WHERE id = ? AND product_id = ?',
       [id, productId]
     );
-
+    
     if (result.affectedRows === 0) {
       connection.release();
       return res.status(404).json({ success: false, message: 'Discount range not found' });
     }
-
+    
     connection.release();
     res.json({ success: true, message: 'Discount range deleted successfully' });
   } catch (error) {
@@ -10054,6 +6710,7 @@ app.delete('/api/products/:productId/discount-ranges/:id', requireAdminAuth, asy
 
 
 // ==================== IMAGE UPLOAD HANDLING WITH CLOUDINARY ====================
+const MAX_PRODUCT_IMAGE_SIZE_BYTES = 20 * 1024 * 1024;
 app.post('/api/upload/:productId?', requireAdminAuth, async (req, res) => {
   try {
     if (!req.files || Object.keys(req.files).length === 0) {
@@ -10108,6 +6765,12 @@ app.post('/api/upload/:productId?', requireAdminAuth, async (req, res) => {
         return res.status(400).json({
           success: false,
           message: 'Invalid file type. Only JPEG, PNG, WebP and MP4/WEBM/OGG/MOV videos are allowed.'
+        });
+      }
+      if (String(file.mimetype || '').startsWith('image/') && file.size > MAX_PRODUCT_IMAGE_SIZE_BYTES) {
+        return res.status(413).json({
+          success: false,
+          message: 'Each image must be 20 MB or smaller.'
         });
       }
 
@@ -10308,7 +6971,7 @@ async function createAdminOtpAttempt(ip) {
 }
 
 // 1. Admin: Generate OTP – only DB insert (no email)
-app.post('/api/admin/send-otp', async (req, res) => {
+app.post('/api/admin/send-otp', otpSendLimiter, async (req, res) => {
   try {
     const rawIp = req.headers['x-forwarded-for'] || req.socket.remoteAddress || '';
     const ip = Array.isArray(rawIp) ? rawIp[0] : String(rawIp).split(',')[0].trim();
@@ -10338,7 +7001,7 @@ app.post('/api/admin/send-otp', async (req, res) => {
 });
 
 // 1.b Admin: Send email for latest OTP (separate endpoint, DB‑centric)
-app.post('/api/admin/send-otp-email', async (req, res) => {
+app.post('/api/admin/send-otp-email', otpSendLimiter, async (req, res) => {
   let connection;
   try {
     const adminEmail = 'yokebud@gmail.com';
@@ -10406,7 +7069,7 @@ app.post('/api/admin/send-otp-email', async (req, res) => {
 });
 
 // 2. Admin: Verify OTP Route (Checks the LATEST OTP)
-app.post('/api/admin/verify-otp', async (req, res) => {
+app.post('/api/admin/verify-otp', otpVerifyLimiter, async (req, res) => {
   let connection;
   try {
     const { otp } = req.body;
@@ -10460,8 +7123,11 @@ app.post('/api/admin/verify-otp', async (req, res) => {
       maxAge: 365 * 24 * 60 * 60 * 1000
     });
 
+    // Generate admin token to include in response
+    const adminToken = generateAdminToken();
+
     connection.release();
-    res.json({ success: true, message: 'Authentication Verified' });
+    res.json({ success: true, message: 'Authentication Verified', token: adminToken });
 
   } catch (error) {
     console.error('Verify Error:', error);
@@ -10524,23 +7190,34 @@ app.get('/api/admin/users/summary', requireAdminAuth, async (req, res) => {
     const connection = await pool.getConnection();
 
     const [totalRows] = await connection.query(
-      'SELECT COUNT(*) as count FROM user_profiles'
+      "SELECT COUNT(DISTINCT user_id) as count FROM user_profiles WHERE user_id IS NOT NULL AND TRIM(user_id) <> ''"
     );
 
     // Return last 60 days of signup timestamps for frontend growth/activity
     const [recentRows] = await connection.query(
-      `SELECT created_at FROM user_profiles 
-       WHERE created_at >= DATE_SUB(NOW(), INTERVAL 60 DAY)
-       ORDER BY created_at DESC`
+      `SELECT first_created_at AS created_at
+       FROM (
+         SELECT user_id, MIN(created_at) AS first_created_at
+         FROM user_profiles
+         WHERE user_id IS NOT NULL AND TRIM(user_id) <> ''
+         GROUP BY user_id
+       ) AS unique_users
+       WHERE first_created_at >= DATE_SUB(NOW(), INTERVAL 60 DAY)
+       ORDER BY first_created_at DESC`
     );
 
     // Aggregate last 30 days by date for quick activity charting
     const [activityRows] = await connection.query(
-      `SELECT DATE(created_at) as date, COUNT(*) as count
-       FROM user_profiles
-       WHERE created_at >= DATE_SUB(CURDATE(), INTERVAL 30 DAY)
-       GROUP BY DATE(created_at)
-       ORDER BY DATE(created_at)`
+      `SELECT DATE(first_created_at) AS date, COUNT(*) AS count
+       FROM (
+         SELECT user_id, MIN(created_at) AS first_created_at
+         FROM user_profiles
+         WHERE user_id IS NOT NULL AND TRIM(user_id) <> ''
+         GROUP BY user_id
+       ) AS unique_users
+       WHERE first_created_at >= DATE_SUB(CURDATE(), INTERVAL 30 DAY)
+       GROUP BY DATE(first_created_at)
+       ORDER BY DATE(first_created_at)`
     );
 
     connection.release();
@@ -10563,12 +7240,18 @@ app.get('/api/admin/user-profiles', requireAdminAuth, async (req, res) => {
   try {
     connection = await pool.getConnection();
     const [rows] = await connection.query(`
-      SELECT id, user_id, first_name, last_name, phone, address, house_number,
-             apartment, landmark, city, state, zip_code, country,
-             profile_picture, date_of_birth, created_at, updated_at
-      FROM user_profiles
-      WHERE 1
-      ORDER BY created_at DESC
+      SELECT profile.id, profile.user_id, profile.first_name, profile.last_name,
+             profile.phone, profile.address, profile.house_number, profile.apartment,
+             profile.landmark, profile.city, profile.state, profile.zip_code, profile.country,
+             profile.profile_picture, profile.date_of_birth, profile.created_at, profile.updated_at
+      FROM user_profiles AS profile
+      INNER JOIN (
+        SELECT MAX(id) AS id
+        FROM user_profiles
+        WHERE user_id IS NOT NULL AND TRIM(user_id) <> ''
+        GROUP BY user_id
+      ) AS latest_profile ON latest_profile.id = profile.id
+      ORDER BY profile.created_at DESC
     `);
 
     connection.release();
@@ -10604,15 +7287,2091 @@ app.get('/api/user-profiles/count', async (req, res) => {
   }
 });
 
+// ==================== USER AUTHENTICATION & PROFILE SYSTEM ====================
+
+const requireUserAuth = (req, res, next) => {
+  const authHeader = req.headers.authorization || req.headers.Authorization || '';
+  if (!authHeader.startsWith('Bearer ')) {
+    return res.status(401).json({ success: false, message: 'Authentication required' });
+  }
+  const token = authHeader.slice(7);
+  try {
+    const decoded = jwt.verify(token, JWT_SECRET);
+    if (decoded.type !== 'user') {
+      return res.status(403).json({ success: false, message: 'Invalid token type' });
+    }
+    req.user = { userId: decoded.userId };
+    next();
+  } catch (err) {
+    return res.status(401).json({ success: false, message: 'Invalid or expired token' });
+  }
+};
+
+const generateOtpCode = () => {
+  return Math.floor(100000 + Math.random() * 900000).toString();
+};
+
+const sendUserOtpEmail = async (email, otp, purpose = 'login') => {
+  try {
+    const purposeText = purpose === 'registration' ? 'Account Verification' : 'Sign In';
+    const htmlContent = `
+      <div style="font-family:'Poppins',Arial,sans-serif;max-width:560px;margin:0 auto;background:#0b0b0b;color:#f5f5f5;border-radius:14px;overflow:hidden;border:1px solid rgba(212,175,55,0.25)">
+        <div style="padding:28px 24px;background:linear-gradient(135deg,#BF953F,#FCF6BA,#B38728,#FBF5B7,#AA771C);text-align:center">
+          <h2 style="margin:0;color:#000;font-weight:800;letter-spacing:0.5px">YOKEBUD Craft</h2>
+        </div>
+        <div style="padding:30px 28px">
+          <h3 style="margin:0 0 10px;color:#FBF5B7;font-size:1.25rem">${purposeText} Code</h3>
+          <p style="margin:0 0 22px;color:#aaa;line-height:1.6">Use the 6-digit code below to ${purpose === 'registration' ? 'create your account' : 'complete your sign in'}. This code expires in <strong style="color:#FBF5B7">10 minutes</strong>.</p>
+          <div style="background:rgba(191,149,63,0.08);border:1px solid rgba(212,175,55,0.35);border-radius:12px;padding:22px;text-align:center;margin-bottom:20px">
+            <div style="font-size:2.2rem;font-weight:800;letter-spacing:18px;color:#FBF5B7;line-height:1">${otp}</div>
+          </div>
+          <p style="margin:0;color:#777;font-size:0.8rem;line-height:1.55">If you did not request this, you can safely ignore this email. Never share your OTP with anyone.</p>
+        </div>
+        <div style="padding:18px 28px;background:rgba(255,255,255,0.02);border-top:1px solid rgba(255,255,255,0.05);text-align:center;color:#666;font-size:0.75rem">
+          © ${new Date().getFullYear()} Yokebud Craft — Laser Engraving, Cutting & Apparel Printing Studio
+        </div>
+      </div>
+    `;
+    await sendMail({
+      to: email,
+      subject: `Your ${purposeText} OTP for Yokebud Craft: ${otp}`,
+      html: htmlContent,
+    });
+    return true;
+  } catch (err) {
+    console.error('User OTP email send error:', err.message);
+    return false;
+  }
+};
+
+(async () => {
+  let conn;
+  try {
+    conn = await pool.getConnection();
+    const dbName = process.env.DB_NAME;
+
+    await conn.query(`
+      CREATE TABLE IF NOT EXISTS user_credentials (
+        user_id VARCHAR(100) NOT NULL PRIMARY KEY,
+        email VARCHAR(255) NOT NULL UNIQUE,
+        google_uid VARCHAR(255) NULL UNIQUE,
+        display_name VARCHAR(255) NULL,
+        photo_url VARCHAR(500) NULL,
+        email_verified TINYINT(1) NOT NULL DEFAULT 0,
+        auth_provider ENUM('email','google','both') NOT NULL DEFAULT 'email',
+        created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+        KEY idx_email (email),
+        KEY idx_google_uid (google_uid)
+      )
+    `);
+
+    const [ucCols] = await conn.query(
+      `SELECT COLUMN_NAME FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA = ? AND TABLE_NAME = 'user_credentials'`,
+      [dbName]
+    );
+    const ucColSet = new Set((ucCols || []).map(c => c.COLUMN_NAME));
+    const ucMissing = [];
+    if (!ucColSet.has('google_uid')) ucMissing.push(`ADD COLUMN google_uid VARCHAR(255) NULL UNIQUE`);
+    if (!ucColSet.has('display_name')) ucMissing.push(`ADD COLUMN display_name VARCHAR(255) NULL`);
+    if (!ucColSet.has('photo_url')) ucMissing.push(`ADD COLUMN photo_url VARCHAR(500) NULL`);
+    if (!ucColSet.has('email_verified')) ucMissing.push(`ADD COLUMN email_verified TINYINT(1) NOT NULL DEFAULT 0`);
+    if (!ucColSet.has('auth_provider')) ucMissing.push(`ADD COLUMN auth_provider ENUM('email','google','both') NOT NULL DEFAULT 'email'`);
+    if (!ucColSet.has('created_at')) ucMissing.push(`ADD COLUMN created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP`);
+    if (!ucColSet.has('updated_at')) ucMissing.push(`ADD COLUMN updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP`);
+    for (const alter of ucMissing) {
+      try { await conn.query(`ALTER TABLE user_credentials ${alter}`); } catch (e) { console.warn('user_credentials alter skipped:', e.message); }
+    }
+
+    await conn.query(`
+      CREATE TABLE IF NOT EXISTS user_profiles (
+        id INT AUTO_INCREMENT PRIMARY KEY,
+        user_id VARCHAR(100) NOT NULL UNIQUE,
+        first_name VARCHAR(100) NULL,
+        last_name VARCHAR(100) NULL,
+        phone VARCHAR(50) NULL,
+        address VARCHAR(500) NULL,
+        house_number VARCHAR(50) NULL,
+        apartment VARCHAR(50) NULL,
+        landmark VARCHAR(255) NULL,
+        city VARCHAR(100) NULL,
+        state VARCHAR(100) NULL,
+        zip_code VARCHAR(50) NULL,
+        country VARCHAR(100) NULL,
+        profile_picture VARCHAR(500) NULL,
+        date_of_birth DATE NULL,
+        created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+        KEY idx_user_id (user_id)
+      )
+    `);
+
+    const [upCols] = await conn.query(
+      `SELECT COLUMN_NAME FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA = ? AND TABLE_NAME = 'user_profiles'`,
+      [dbName]
+    );
+    const upColSet = new Set((upCols || []).map(c => c.COLUMN_NAME));
+    const upMissing = [];
+    if (!upColSet.has('user_id')) upMissing.push(`ADD COLUMN user_id VARCHAR(100) NOT NULL UNIQUE`);
+    if (!upColSet.has('first_name')) upMissing.push(`ADD COLUMN first_name VARCHAR(100) NULL`);
+    if (!upColSet.has('last_name')) upMissing.push(`ADD COLUMN last_name VARCHAR(100) NULL`);
+    if (!upColSet.has('phone')) upMissing.push(`ADD COLUMN phone VARCHAR(50) NULL`);
+    if (!upColSet.has('address')) upMissing.push(`ADD COLUMN address VARCHAR(500) NULL`);
+    if (!upColSet.has('house_number')) upMissing.push(`ADD COLUMN house_number VARCHAR(50) NULL`);
+    if (!upColSet.has('apartment')) upMissing.push(`ADD COLUMN apartment VARCHAR(50) NULL`);
+    if (!upColSet.has('landmark')) upMissing.push(`ADD COLUMN landmark VARCHAR(255) NULL`);
+    if (!upColSet.has('city')) upMissing.push(`ADD COLUMN city VARCHAR(100) NULL`);
+    if (!upColSet.has('state')) upMissing.push(`ADD COLUMN state VARCHAR(100) NULL`);
+    if (!upColSet.has('zip_code')) upMissing.push(`ADD COLUMN zip_code VARCHAR(50) NULL`);
+    if (!upColSet.has('country')) upMissing.push(`ADD COLUMN country VARCHAR(100) NULL`);
+    if (!upColSet.has('profile_picture')) upMissing.push(`ADD COLUMN profile_picture VARCHAR(500) NULL`);
+    if (!upColSet.has('date_of_birth')) upMissing.push(`ADD COLUMN date_of_birth DATE NULL`);
+    if (!upColSet.has('created_at')) upMissing.push(`ADD COLUMN created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP`);
+    if (!upColSet.has('updated_at')) upMissing.push(`ADD COLUMN updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP`);
+    for (const alter of upMissing) {
+      try { await conn.query(`ALTER TABLE user_profiles ${alter}`); } catch (e) { console.warn('user_profiles alter skipped:', e.message); }
+    }
+
+    // Deduplicate user_profiles: user_id must be unique so that
+    // INSERT ... ON DUPLICATE KEY UPDATE works correctly and login never
+    // creates a second profile row for an existing account.
+    try {
+      // Merge any non-null data from duplicate rows into the earliest row
+      // (lowest id) so we don't lose profile details during cleanup.
+      await conn.query(`
+        UPDATE user_profiles target
+        JOIN (
+          SELECT
+            user_id,
+            MIN(id) AS keep_id,
+            MAX(first_name) AS first_name,
+            MAX(last_name) AS last_name,
+            MAX(phone) AS phone,
+            MAX(address) AS address,
+            MAX(house_number) AS house_number,
+            MAX(apartment) AS apartment,
+            MAX(landmark) AS landmark,
+            MAX(city) AS city,
+            MAX(state) AS state,
+            MAX(zip_code) AS zip_code,
+            MAX(country) AS country,
+            MAX(profile_picture) AS profile_picture,
+            MAX(date_of_birth) AS date_of_birth
+          FROM user_profiles
+          GROUP BY user_id
+          HAVING COUNT(*) > 1
+        ) merged ON target.id = merged.keep_id
+        SET
+          target.first_name = COALESCE(target.first_name, merged.first_name),
+          target.last_name = COALESCE(target.last_name, merged.last_name),
+          target.phone = COALESCE(target.phone, merged.phone),
+          target.address = COALESCE(target.address, merged.address),
+          target.house_number = COALESCE(target.house_number, merged.house_number),
+          target.apartment = COALESCE(target.apartment, merged.apartment),
+          target.landmark = COALESCE(target.landmark, merged.landmark),
+          target.city = COALESCE(target.city, merged.city),
+          target.state = COALESCE(target.state, merged.state),
+          target.zip_code = COALESCE(target.zip_code, merged.zip_code),
+          target.country = COALESCE(target.country, merged.country),
+          target.profile_picture = COALESCE(target.profile_picture, merged.profile_picture),
+          target.date_of_birth = COALESCE(target.date_of_birth, merged.date_of_birth)
+      `);
+      // Remove every duplicate row, keeping only the earliest (lowest id) per user_id.
+      await conn.query(`
+        DELETE p1 FROM user_profiles p1
+        JOIN user_profiles p2 ON p1.user_id = p2.user_id AND p1.id > p2.id
+      `);
+    } catch (e) {
+      console.warn('user_profiles dedup skipped:', e.message);
+    }
+
+    // Ensure user_id has a UNIQUE key (idempotent check avoids duplicate-key errors).
+    try {
+      const [idxRows] = await conn.query(
+        `SELECT INDEX_NAME FROM INFORMATION_SCHEMA.STATISTICS
+         WHERE TABLE_SCHEMA = ? AND TABLE_NAME = 'user_profiles' AND COLUMN_NAME = 'user_id' AND NON_UNIQUE = 0`,
+        [dbName]
+      );
+      if (idxRows.length === 0) {
+        await conn.query('ALTER TABLE user_profiles ADD UNIQUE KEY uniq_user_id (user_id)');
+      }
+    } catch (e) {
+      console.warn('user_profiles unique key add skipped:', e.message);
+    }
+
+    await conn.query(`
+      CREATE TABLE IF NOT EXISTS user_otps (
+        id INT AUTO_INCREMENT PRIMARY KEY,
+        email VARCHAR(255) NOT NULL,
+        otp_code VARCHAR(6) NOT NULL,
+        purpose ENUM('login','registration') NOT NULL DEFAULT 'login',
+        expires_at DATETIME NOT NULL,
+        is_used TINYINT(1) NOT NULL DEFAULT 0,
+        created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        KEY idx_email_purpose (email, purpose),
+        KEY idx_expires (expires_at)
+      )
+    `);
+
+    const [uoCols] = await conn.query(
+      `SELECT COLUMN_NAME FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA = ? AND TABLE_NAME = 'user_otps'`,
+      [dbName]
+    );
+    const uoColSet = new Set((uoCols || []).map(c => c.COLUMN_NAME));
+    const uoMissing = [];
+    if (!uoColSet.has('purpose')) uoMissing.push(`ADD COLUMN purpose ENUM('login','registration') NOT NULL DEFAULT 'login'`);
+    if (!uoColSet.has('expires_at')) uoMissing.push(`ADD COLUMN expires_at DATETIME NOT NULL`);
+    if (!uoColSet.has('is_used')) uoMissing.push(`ADD COLUMN is_used TINYINT(1) NOT NULL DEFAULT 0`);
+    if (!uoColSet.has('created_at')) uoMissing.push(`ADD COLUMN created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP`);
+    for (const alter of uoMissing) {
+      try { await conn.query(`ALTER TABLE user_otps ${alter}`); } catch (e) { console.warn('user_otps alter skipped:', e.message); }
+    }
+
+    await conn.query(`
+      CREATE TABLE IF NOT EXISTS user_wishlists (
+        id INT AUTO_INCREMENT PRIMARY KEY,
+        user_id VARCHAR(100) NOT NULL,
+        product_id INT NOT NULL,
+        added_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        UNIQUE KEY uniq_user_product (user_id, product_id),
+        KEY idx_user_id (user_id),
+        KEY idx_product_id (product_id)
+      )
+    `);
+
+    try {
+      const [uwCols] = await conn.query(
+        `SELECT COLUMN_NAME FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA = ? AND TABLE_NAME = 'user_wishlists'`,
+        [dbName]
+      );
+      if ((uwCols || []).length === 0) throw new Error('retry as user_wishlist');
+    } catch (_) {
+      try {
+        await conn.query(`RENAME TABLE user_wishlist TO user_wishlists`);
+      } catch (__) {}
+    }
+
+    const [uwCols] = await conn.query(
+      `SELECT COLUMN_NAME FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA = ? AND TABLE_NAME = 'user_wishlists'`,
+      [dbName]
+    );
+    const uwColSet = new Set((uwCols || []).map(c => c.COLUMN_NAME));
+    const uwMissing = [];
+    if (!uwColSet.has('user_id')) uwMissing.push(`ADD COLUMN user_id VARCHAR(100) NOT NULL`);
+    if (!uwColSet.has('product_id')) uwMissing.push(`ADD COLUMN product_id INT NOT NULL`);
+    if (!uwColSet.has('added_at')) uwMissing.push(`ADD COLUMN added_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP`);
+    for (const alter of uwMissing) {
+      try { await conn.query(`ALTER TABLE user_wishlists ${alter}`); } catch (e) { console.warn('user_wishlists alter skipped:', e.message); }
+    }
+    try { await conn.query(`ALTER TABLE user_wishlists ADD UNIQUE KEY uniq_user_product (user_id, product_id)`); } catch (_) {}
+
+    await conn.query(`
+      CREATE TABLE IF NOT EXISTS orders (
+        id INT AUTO_INCREMENT PRIMARY KEY,
+        order_id VARCHAR(100) NOT NULL UNIQUE,
+        user_id VARCHAR(100) NULL,
+        customer_name VARCHAR(255) NULL,
+        customer_email VARCHAR(255) NULL,
+        customer_phone VARCHAR(50) NULL,
+        customer_country VARCHAR(100) NULL,
+        status ENUM('pending','paid','processing','shipped','delivered','cancelled','refunded') NOT NULL DEFAULT 'pending',
+        payment_method VARCHAR(50) NULL,
+        payment_status VARCHAR(50) NULL,
+        payment_id VARCHAR(255) NULL,
+        subtotal DECIMAL(12,2) NOT NULL DEFAULT 0,
+        shipping DECIMAL(12,2) NOT NULL DEFAULT 0,
+        tax DECIMAL(12,2) NOT NULL DEFAULT 0,
+        discount DECIMAL(12,2) NOT NULL DEFAULT 0,
+        total DECIMAL(12,2) NOT NULL DEFAULT 0,
+        currency VARCHAR(10) NOT NULL DEFAULT 'EUR',
+        tax_rate DECIMAL(6,2) NULL,
+        tax_details JSON NULL,
+        shipping_method VARCHAR(100) NULL,
+        shipping_address JSON NULL,
+        customer_info JSON NULL,
+        items JSON NULL,
+        product_details JSON NULL,
+        estimated_delivery DATE NULL,
+        delivered_at DATETIME NULL,
+        tracking_number VARCHAR(255) NULL,
+        tracking_url VARCHAR(500) NULL,
+        promo_code VARCHAR(50) NULL,
+        notes TEXT NULL,
+        created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+        KEY idx_user_id (user_id),
+        KEY idx_order_id (order_id),
+        KEY idx_status (status),
+        KEY idx_email (customer_email)
+      )
+    `);
+
+    const [ordCols] = await conn.query(
+      `SELECT COLUMN_NAME FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA = ? AND TABLE_NAME = 'orders'`,
+      [dbName]
+    );
+    const ordColSet = new Set((ordCols || []).map(c => c.COLUMN_NAME));
+    const ordMissing = [];
+    if (!ordColSet.has('order_id')) ordMissing.push(`ADD COLUMN order_id VARCHAR(100) NOT NULL UNIQUE`);
+    if (!ordColSet.has('user_id')) ordMissing.push(`ADD COLUMN user_id VARCHAR(100) NULL`);
+    if (!ordColSet.has('customer_name')) ordMissing.push(`ADD COLUMN customer_name VARCHAR(255) NULL`);
+    if (!ordColSet.has('customer_email')) ordMissing.push(`ADD COLUMN customer_email VARCHAR(255) NULL`);
+    if (!ordColSet.has('customer_phone')) ordMissing.push(`ADD COLUMN customer_phone VARCHAR(50) NULL`);
+    if (!ordColSet.has('customer_country')) ordMissing.push(`ADD COLUMN customer_country VARCHAR(100) NULL`);
+    if (!ordColSet.has('status')) ordMissing.push(`ADD COLUMN status ENUM('pending','paid','processing','shipped','delivered','cancelled','refunded') NOT NULL DEFAULT 'pending'`);
+    if (!ordColSet.has('payment_method')) ordMissing.push(`ADD COLUMN payment_method VARCHAR(50) NULL`);
+    if (!ordColSet.has('payment_status')) ordMissing.push(`ADD COLUMN payment_status VARCHAR(50) NULL`);
+    if (!ordColSet.has('payment_id')) ordMissing.push(`ADD COLUMN payment_id VARCHAR(255) NULL`);
+    if (!ordColSet.has('subtotal')) ordMissing.push(`ADD COLUMN subtotal DECIMAL(12,2) NOT NULL DEFAULT 0`);
+    if (!ordColSet.has('shipping')) ordMissing.push(`ADD COLUMN shipping DECIMAL(12,2) NOT NULL DEFAULT 0`);
+    if (!ordColSet.has('tax')) ordMissing.push(`ADD COLUMN tax DECIMAL(12,2) NOT NULL DEFAULT 0`);
+    if (!ordColSet.has('discount')) ordMissing.push(`ADD COLUMN discount DECIMAL(12,2) NOT NULL DEFAULT 0`);
+    if (!ordColSet.has('total')) ordMissing.push(`ADD COLUMN total DECIMAL(12,2) NOT NULL DEFAULT 0`);
+    if (!ordColSet.has('currency')) ordMissing.push(`ADD COLUMN currency VARCHAR(10) NOT NULL DEFAULT 'EUR'`);
+    if (!ordColSet.has('tax_rate')) ordMissing.push(`ADD COLUMN tax_rate DECIMAL(6,2) NULL`);
+    if (!ordColSet.has('tax_details')) ordMissing.push(`ADD COLUMN tax_details JSON NULL`);
+    if (!ordColSet.has('shipping_method')) ordMissing.push(`ADD COLUMN shipping_method VARCHAR(100) NULL`);
+    if (!ordColSet.has('shipping_address')) ordMissing.push(`ADD COLUMN shipping_address JSON NULL`);
+    if (!ordColSet.has('customer_info')) ordMissing.push(`ADD COLUMN customer_info JSON NULL`);
+    if (!ordColSet.has('items')) ordMissing.push(`ADD COLUMN items JSON NULL`);
+    if (!ordColSet.has('product_details')) ordMissing.push(`ADD COLUMN product_details JSON NULL`);
+    if (!ordColSet.has('estimated_delivery_date') && !ordColSet.has('estimated_delivery')) ordMissing.push(`ADD COLUMN estimated_delivery DATE NULL`);
+    if (!ordColSet.has('delivered_at')) ordMissing.push(`ADD COLUMN delivered_at DATETIME NULL`);
+    if (!ordColSet.has('tracking_number')) ordMissing.push(`ADD COLUMN tracking_number VARCHAR(255) NULL`);
+    if (!ordColSet.has('tracking_url')) ordMissing.push(`ADD COLUMN tracking_url VARCHAR(500) NULL`);
+    if (!ordColSet.has('promo_code')) ordMissing.push(`ADD COLUMN promo_code VARCHAR(50) NULL`);
+    if (!ordColSet.has('notes')) ordMissing.push(`ADD COLUMN notes TEXT NULL`);
+    if (!ordColSet.has('created_at')) ordMissing.push(`ADD COLUMN created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP`);
+    if (!ordColSet.has('updated_at')) ordMissing.push(`ADD COLUMN updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP`);
+    for (const alter of ordMissing) {
+      try { await conn.query(`ALTER TABLE orders ${alter}`); } catch (e) { console.warn('orders alter skipped:', e.message); }
+    }
+
+    conn.release();
+    console.log('User auth tables ready.');
+  } catch (err) {
+    if (conn) { try { conn.release(); } catch (_) {} }
+    console.error('User auth table setup error:', err.message);
+  }
+})();
+
+const splitDisplayName = (displayName) => {
+  const d = (displayName || '').trim();
+  if (!d) return [null, null];
+  const parts = d.split(/\s+/);
+  const first = parts[0] || null;
+  const last = parts.slice(1).join(' ') || null;
+  return [first, last];
+};
+
+app.post('/api/user/auth/firebase-google', async (req, res) => {
+  let conn;
+  try {
+    const { user: fbUser } = req.body || {};
+    if (!fbUser || !fbUser.email || !fbUser.uid) {
+      return res.status(400).json({ success: false, message: 'Invalid Google user data' });
+    }
+    const email = String(fbUser.email).toLowerCase().trim();
+    const uid = String(fbUser.uid);
+    const [firstName, lastName] = splitDisplayName(fbUser.displayName);
+
+    conn = await pool.getConnection();
+
+    let [credRows] = await conn.query(
+      'SELECT user_id FROM user_credentials WHERE email = ? OR google_uid = ? LIMIT 1',
+      [email, uid]
+    );
+    let userId;
+    if (credRows.length > 0) {
+      userId = credRows[0].user_id;
+      await conn.query(
+        `UPDATE user_credentials SET
+          google_uid = COALESCE(google_uid, ?),
+          display_name = COALESCE(NULLIF(display_name, ''), ?),
+          photo_url = COALESCE(NULLIF(photo_url, ''), ?),
+          email_verified = CASE WHEN email_verified = 0 THEN ? ELSE email_verified END,
+          auth_provider = CASE
+            WHEN auth_provider = 'email' THEN 'both'
+            ELSE auth_provider
+          END,
+          updated_at = NOW()
+         WHERE user_id = ?`,
+        [
+          uid,
+          fbUser.displayName || null,
+          fbUser.photoURL || null,
+          fbUser.emailVerified ? 1 : 0,
+          userId,
+        ]
+      );
+    } else {
+      userId = `usr_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+      await conn.query(
+        `INSERT INTO user_credentials (user_id, email, google_uid, display_name, photo_url, email_verified, auth_provider)
+         VALUES (?, ?, ?, ?, ?, ?, 'google')`,
+        [
+          userId,
+          email,
+          uid,
+          fbUser.displayName || null,
+          fbUser.photoURL || null,
+          fbUser.emailVerified ? 1 : 0,
+        ]
+      );
+    }
+
+    // Upsert profile: keep a single row per user_id and fill in any missing
+    // identity fields from the Google account.
+    const [profileExists] = await conn.query(
+      'SELECT id FROM user_profiles WHERE user_id = ? LIMIT 1',
+      [userId]
+    );
+    if (profileExists.length === 0) {
+      await conn.query(
+        'INSERT INTO user_profiles (user_id, first_name, last_name, profile_picture) VALUES (?, ?, ?, ?)',
+        [userId, firstName, lastName, fbUser.photoURL || null]
+      );
+    } else {
+      await conn.query(
+        `UPDATE user_profiles SET
+           first_name = COALESCE(NULLIF(first_name, ''), ?),
+           last_name = COALESCE(NULLIF(last_name, ''), ?),
+           profile_picture = COALESCE(NULLIF(profile_picture, ''), ?),
+           updated_at = NOW()
+         WHERE user_id = ?`,
+        [firstName, lastName, fbUser.photoURL || null, userId]
+      );
+    }
+
+    const [profileRows] = await conn.query(
+      'SELECT * FROM user_profiles WHERE user_id = ? LIMIT 1',
+      [userId]
+    );
+    const profile = profileRows[0] || null;
+    conn.release();
+
+    const token = generateToken(userId);
+    res.json({
+      success: true,
+      token,
+      user: profile
+        ? { ...profile, email }
+        : { user_id: userId, first_name: firstName, last_name: lastName, email },
+    });
+  } catch (err) {
+    if (conn) { try { conn.release(); } catch (_) {} }
+    console.error('Firebase Google auth error:', err);
+    res.status(500).json({ success: false, message: 'Authentication failed' });
+  }
+});
+
+app.post('/api/user/login/send-otp', otpSendLimiter, async (req, res) => {
+  let conn;
+  try {
+    const { email } = req.body || {};
+    if (!email) return res.status(400).json({ success: false, message: 'Email is required' });
+    const normalizedEmail = String(email).toLowerCase().trim();
+
+    conn = await pool.getConnection();
+    const [credRows] = await conn.query(
+      'SELECT user_id FROM user_credentials WHERE email = ? LIMIT 1',
+      [normalizedEmail]
+    );
+    if (credRows.length === 0) {
+      conn.release();
+      return res.status(404).json({ success: false, message: 'No account found with this email. Please create an account first.' });
+    }
+
+    const otp = generateOtpCode();
+    const expiresAt = new Date(Date.now() + 10 * 60 * 1000);
+    await conn.query(
+      'INSERT INTO user_otps (email, otp_code, purpose, expires_at) VALUES (?, ?, ?, ?)',
+      [normalizedEmail, otp, 'login', expiresAt]
+    );
+    conn.release();
+
+    const emailSent = await sendUserOtpEmail(normalizedEmail, otp, 'login');
+    res.json({
+      success: true,
+      message: emailSent ? 'OTP sent to your email' : 'OTP generated (email delivery skipped)',
+      debug_otp: process.env.NODE_ENV === 'development' ? otp : undefined,
+    });
+  } catch (err) {
+    if (conn) { try { conn.release(); } catch (_) {} }
+    console.error('Login send OTP error:', err);
+    res.status(500).json({ success: false, message: 'Failed to send OTP' });
+  }
+});
+
+app.post('/api/user/register/send-otp', otpSendLimiter, async (req, res) => {
+  let conn;
+  try {
+    const { email } = req.body || {};
+    if (!email) return res.status(400).json({ success: false, message: 'Email is required' });
+    const normalizedEmail = String(email).toLowerCase().trim();
+
+    conn = await pool.getConnection();
+    const [credRows] = await conn.query(
+      'SELECT user_id FROM user_credentials WHERE email = ? LIMIT 1',
+      [normalizedEmail]
+    );
+    let isNew = credRows.length === 0;
+    if (!isNew) {
+      conn.release();
+      return res.status(409).json({ success: false, message: 'An account with this email already exists. Please sign in instead.' });
+    }
+
+    const otp = generateOtpCode();
+    const expiresAt = new Date(Date.now() + 10 * 60 * 1000);
+    await conn.query(
+      'INSERT INTO user_otps (email, otp_code, purpose, expires_at) VALUES (?, ?, ?, ?)',
+      [normalizedEmail, otp, 'registration', expiresAt]
+    );
+    conn.release();
+
+    const emailSent = await sendUserOtpEmail(normalizedEmail, otp, 'registration');
+    res.json({
+      success: true,
+      message: emailSent ? 'Verification OTP sent to your email' : 'OTP generated (email delivery skipped)',
+      debug_otp: process.env.NODE_ENV === 'development' ? otp : undefined,
+    });
+  } catch (err) {
+    if (conn) { try { conn.release(); } catch (_) {} }
+    console.error('Register send OTP error:', err);
+    res.status(500).json({ success: false, message: 'Failed to send OTP' });
+  }
+});
+
+app.post('/api/user/login/verify-otp', otpVerifyLimiter, async (req, res) => {
+  let conn;
+  try {
+    const { email, otp } = req.body || {};
+    if (!email || !otp) return res.status(400).json({ success: false, message: 'Email and OTP are required' });
+    const normalizedEmail = String(email).toLowerCase().trim();
+    const otpCode = String(otp).trim();
+
+    conn = await pool.getConnection();
+    await conn.query('START TRANSACTION');
+
+    const [otpRows] = await conn.query(
+      `SELECT * FROM user_otps
+       WHERE email = ? AND purpose = 'login' AND is_used = 0
+       ORDER BY id DESC LIMIT 1`,
+      [normalizedEmail]
+    );
+
+    if (otpRows.length === 0) {
+      await conn.query('ROLLBACK');
+      conn.release();
+      return res.status(400).json({ success: false, message: 'No OTP found. Please request a new one.' });
+    }
+    const otpRec = otpRows[0];
+    if (new Date() > new Date(otpRec.expires_at)) {
+      await conn.query('ROLLBACK');
+      conn.release();
+      return res.status(410).json({ success: false, message: 'OTP has expired. Please request a new one.' });
+    }
+    if (String(otpRec.otp_code) !== otpCode) {
+      await conn.query('ROLLBACK');
+      conn.release();
+      return res.status(400).json({ success: false, message: 'Invalid OTP. Please check and try again.' });
+    }
+
+    await conn.query('UPDATE user_otps SET is_used = 1 WHERE id = ?', [otpRec.id]);
+
+    const [credRows] = await conn.query(
+      'SELECT user_id FROM user_credentials WHERE email = ? LIMIT 1',
+      [normalizedEmail]
+    );
+    if (credRows.length === 0) {
+      await conn.query('ROLLBACK');
+      conn.release();
+      return res.status(404).json({ success: false, message: 'No account found. Please register first.' });
+    }
+    const userId = credRows[0].user_id;
+
+    // Only create a profile row if one does not already exist for this user.
+    // user_id is UNIQUE, so this guarantees a single profile per account.
+    const [existingProfile] = await conn.query(
+      'SELECT id FROM user_profiles WHERE user_id = ? LIMIT 1',
+      [userId]
+    );
+    if (existingProfile.length === 0) {
+      await conn.query('INSERT INTO user_profiles (user_id) VALUES (?)', [userId]);
+    }
+
+    await conn.query('COMMIT');
+
+    const [profileRows] = await conn.query(
+      'SELECT * FROM user_profiles WHERE user_id = ? LIMIT 1',
+      [userId]
+    );
+    conn.release();
+
+    const token = generateToken(userId);
+    res.json({
+      success: true,
+      token,
+      user: profileRows[0]
+        ? { ...profileRows[0], email: normalizedEmail }
+        : { user_id: userId, email: normalizedEmail },
+    });
+  } catch (err) {
+    if (conn) { try { conn.query('ROLLBACK'); conn.release(); } catch (_) {} }
+    console.error('Login verify OTP error:', err);
+    res.status(500).json({ success: false, message: 'Verification failed' });
+  }
+});
+
+app.post('/api/user/register/verify-otp', otpVerifyLimiter, async (req, res) => {
+  let conn;
+  try {
+    const { email, otp } = req.body || {};
+    if (!email || !otp) return res.status(400).json({ success: false, message: 'Email and OTP are required' });
+    const normalizedEmail = String(email).toLowerCase().trim();
+    const otpCode = String(otp).trim();
+
+    conn = await pool.getConnection();
+    await conn.query('START TRANSACTION');
+
+    const [otpRows] = await conn.query(
+      `SELECT * FROM user_otps
+       WHERE email = ? AND purpose = 'registration' AND is_used = 0
+       ORDER BY id DESC LIMIT 1`,
+      [normalizedEmail]
+    );
+
+    if (otpRows.length === 0) {
+      await conn.query('ROLLBACK');
+      conn.release();
+      return res.status(400).json({ success: false, message: 'No OTP found. Please request a new one.' });
+    }
+    const otpRec = otpRows[0];
+    if (new Date() > new Date(otpRec.expires_at)) {
+      await conn.query('ROLLBACK');
+      conn.release();
+      return res.status(410).json({ success: false, message: 'OTP has expired. Please request a new one.' });
+    }
+    if (String(otpRec.otp_code) !== otpCode) {
+      await conn.query('ROLLBACK');
+      conn.release();
+      return res.status(400).json({ success: false, message: 'Invalid OTP. Please check and try again.' });
+    }
+
+    // Reuse the existing account if the email was already registered (defensive
+    // guard in case two registration attempts race past the send-otp check).
+    const [existingCred] = await conn.query(
+      'SELECT user_id FROM user_credentials WHERE email = ? LIMIT 1',
+      [normalizedEmail]
+    );
+    let userId;
+    if (existingCred.length > 0) {
+      userId = existingCred[0].user_id;
+    } else {
+      userId = `usr_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+      await conn.query(
+        'INSERT INTO user_credentials (user_id, email, auth_provider) VALUES (?, ?, \'email\')',
+        [userId, normalizedEmail]
+      );
+    }
+
+    // Only create a profile row if one does not already exist for this user.
+    const [existingProfile] = await conn.query(
+      'SELECT id FROM user_profiles WHERE user_id = ? LIMIT 1',
+      [userId]
+    );
+    if (existingProfile.length === 0) {
+      await conn.query('INSERT INTO user_profiles (user_id) VALUES (?)', [userId]);
+    }
+    await conn.query('UPDATE user_otps SET is_used = 1 WHERE id = ?', [otpRec.id]);
+    await conn.query('COMMIT');
+
+    const [profileRows] = await conn.query(
+      'SELECT * FROM user_profiles WHERE user_id = ? LIMIT 1',
+      [userId]
+    );
+    conn.release();
+
+    const token = generateToken(userId);
+    res.json({
+      success: true,
+      token,
+      user: profileRows[0]
+        ? { ...profileRows[0], email: normalizedEmail }
+        : { user_id: userId, email: normalizedEmail },
+    });
+  } catch (err) {
+    if (conn) { try { conn.query('ROLLBACK'); conn.release(); } catch (_) {} }
+    console.error('Register verify OTP error:', err);
+    res.status(500).json({ success: false, message: 'Verification failed' });
+  }
+});
+
+app.get('/api/user/profile', requireUserAuth, async (req, res) => {
+  let conn;
+  try {
+    const userId = req.user.userId;
+    conn = await pool.getConnection();
+    // user_profiles.user_id is UNIQUE; join user_credentials to expose the
+    // account email (not stored in profiles).
+    const [profileRows] = await conn.query(
+      `SELECT p.*, c.email
+         FROM user_profiles p
+         LEFT JOIN user_credentials c ON c.user_id = p.user_id
+        WHERE p.user_id = ?
+        ORDER BY p.id ASC
+        LIMIT 1`,
+      [userId]
+    );
+    if (profileRows.length === 0) {
+      await conn.query(
+        'INSERT INTO user_profiles (user_id) VALUES (?)',
+        [userId]
+      );
+      const [pRows] = await conn.query(
+        `SELECT p.*, c.email
+           FROM user_profiles p
+           LEFT JOIN user_credentials c ON c.user_id = p.user_id
+          WHERE p.user_id = ?
+          ORDER BY p.id ASC
+          LIMIT 1`,
+        [userId]
+      );
+      conn.release();
+      return res.json({ success: true, user: pRows[0] });
+    }
+    conn.release();
+    res.json({ success: true, user: profileRows[0] });
+  } catch (err) {
+    if (conn) { try { conn.release(); } catch (_) {} }
+    console.error('Get user profile error:', err);
+    res.status(500).json({ success: false, message: 'Failed to load profile' });
+  }
+});
+
+app.put('/api/user/profile', requireUserAuth, async (req, res) => {
+  let conn;
+  try {
+    const userId = req.user.userId;
+    const body = req.body || {};
+    const allowed = [
+      'first_name','last_name','phone','address','house_number','apartment',
+      'landmark','city','state','zip_code','country','profile_picture','date_of_birth'
+    ];
+    const providedKeys = allowed.filter((key) => body[key] !== undefined);
+    const fields = providedKeys.map((key) => `${key} = ?`);
+    const values = providedKeys.map((key) => (body[key] === '' ? null : body[key]));
+
+    conn = await pool.getConnection();
+
+    const [existing] = await conn.query(
+      'SELECT id FROM user_profiles WHERE user_id = ? LIMIT 1',
+      [userId]
+    );
+
+    if (existing.length > 0) {
+      // user_profiles.user_id is UNIQUE, so there is exactly one row to update.
+      const setClause = fields.length > 0
+        ? `${fields.join(', ')}, updated_at = NOW()`
+        : 'updated_at = NOW()';
+      await conn.query(
+        `UPDATE user_profiles SET ${setClause} WHERE user_id = ?`,
+        [...values, userId]
+      );
+    } else if (providedKeys.length > 0) {
+      await conn.query(
+        `INSERT INTO user_profiles (user_id, ${providedKeys.join(', ')})
+         VALUES (?, ${providedKeys.map(() => '?').join(', ')})`,
+        [userId, ...values]
+      );
+    } else {
+      await conn.query('INSERT INTO user_profiles (user_id) VALUES (?)', [userId]);
+    }
+
+    const [profileRows] = await conn.query(
+      `SELECT p.*, c.email
+         FROM user_profiles p
+         LEFT JOIN user_credentials c ON c.user_id = p.user_id
+        WHERE p.user_id = ?
+        ORDER BY p.id ASC
+        LIMIT 1`,
+      [userId]
+    );
+    conn.release();
+    res.json({ success: true, user: profileRows[0] });
+  } catch (err) {
+    if (conn) { try { conn.release(); } catch (_) {} }
+    console.error('Update user profile error:', err);
+    res.status(500).json({ success: false, message: 'Failed to update profile' });
+  }
+});
+
+app.get('/api/user/orders', requireUserAuth, async (req, res) => {
+  let conn;
+  try {
+    const userId = req.user.userId;
+    conn = await pool.getConnection();
+    const [rows] = await conn.query(
+      `SELECT * FROM orders
+       WHERE user_id = ?
+         AND (LOWER(COALESCE(payment_method, '')) <> 'stripe'
+              OR LOWER(COALESCE(payment_status, '')) IN ('paid', 'succeeded'))
+       ORDER BY created_at DESC`,
+      [userId]
+    );
+    conn.release();
+    const orders = rows.map(o => {
+      const parsed = { ...o };
+      if (o.shipping_address && typeof o.shipping_address === 'string') {
+        try { parsed.shipping_address = JSON.parse(o.shipping_address); } catch (_) {}
+      }
+      if (o.customer_info && typeof o.customer_info === 'string') {
+        try { parsed.customer_info = JSON.parse(o.customer_info); } catch (_) {}
+      }
+      if (o.items && typeof o.items === 'string') {
+        try { parsed.items = JSON.parse(o.items); } catch (_) {}
+      }
+      if (o.product_details && typeof o.product_details === 'string') {
+        try { parsed.product_details = JSON.parse(o.product_details); } catch (_) {}
+      }
+      return parsed;
+    });
+    res.json({ success: true, orders });
+  } catch (err) {
+    if (conn) { try { conn.release(); } catch (_) {} }
+    console.error('Get user orders error:', err);
+    res.status(500).json({ success: false, message: 'Failed to load orders' });
+  }
+});
+
+app.get('/api/user/wishlist', requireUserAuth, async (req, res) => {
+  let conn;
+  try {
+    const userId = req.user.userId;
+    conn = await pool.getConnection();
+    const [rows] = await conn.query(
+      `SELECT w.id, w.user_id, w.product_id, w.added_at,
+              p.product_name, p.slug, p.price, p.sale_price, p.stock_quantity, p.product_photos,
+              p.product_type, p.customization_mode
+       FROM user_wishlists w
+       LEFT JOIN products p ON p.id = w.product_id
+       WHERE w.user_id = ?
+       ORDER BY w.added_at DESC`,
+      [userId]
+    );
+    conn.release();
+    const wishlist = rows.map(r => {
+      const out = { ...r, _id: r.id, id: r.product_id };
+      if (r.product_photos) {
+        try {
+          const photos = typeof r.product_photos === 'string' ? JSON.parse(r.product_photos) : r.product_photos;
+          out.product_photos = Array.isArray(photos) ? photos : (r.product_photos ? [r.product_photos] : []);
+          out.images = out.product_photos;
+          out.firstImage = out.product_photos[0] || '';
+          out.image = out.product_photos[0] || '';
+        } catch (_) {
+          out.product_photos = [];
+          out.images = [];
+          out.firstImage = '';
+          out.image = '';
+        }
+      }
+      if (!out.image || !out.firstImage) {
+        out.image = '';
+        out.firstImage = '';
+      }
+      return out;
+    });
+    res.json({ success: true, wishlist });
+  } catch (err) {
+    if (conn) { try { conn.release(); } catch (_) {} }
+    console.error('Get user wishlist error:', err);
+    res.status(500).json({ success: false, message: 'Failed to load wishlist' });
+  }
+});
+
+app.get('/api/user/wishlist/check/:productId', requireUserAuth, async (req, res) => {
+  let conn;
+  try {
+    const userId = req.user.userId;
+    const productId = parseInt(req.params.productId, 10);
+    if (!Number.isFinite(productId) || productId <= 0) {
+      return res.status(400).json({ success: false, message: 'Invalid product ID' });
+    }
+
+    conn = await pool.getConnection();
+    const [rows] = await conn.query(
+      'SELECT 1 FROM user_wishlists WHERE user_id = ? AND product_id = ? LIMIT 1',
+      [userId, productId]
+    );
+    conn.release();
+    res.json({ success: true, exists: rows.length > 0 });
+  } catch (err) {
+    if (conn) { try { conn.release(); } catch (_) {} }
+    console.error('Check user wishlist error:', err);
+    res.status(500).json({ success: false, message: 'Failed to check wishlist' });
+  }
+});
+
+app.post('/api/user/wishlist/:productId', requireUserAuth, async (req, res) => {
+  let conn;
+  try {
+    const userId = req.user.userId;
+    const productId = parseInt(req.params.productId, 10);
+    if (!Number.isFinite(productId) || productId <= 0) {
+      return res.status(400).json({ success: false, message: 'Invalid product ID' });
+    }
+    conn = await pool.getConnection();
+    await conn.query(
+      `INSERT IGNORE INTO user_wishlists (user_id, product_id) VALUES (?, ?)`,
+      [userId, productId]
+    );
+    conn.release();
+    res.json({ success: true, message: 'Added to wishlist' });
+  } catch (err) {
+    if (conn) { try { conn.release(); } catch (_) {} }
+    console.error('Add to wishlist error:', err);
+    res.status(500).json({ success: false, message: 'Failed to add to wishlist' });
+  }
+});
+
+app.delete('/api/user/wishlist/:productId', requireUserAuth, async (req, res) => {
+  let conn;
+  try {
+    const userId = req.user.userId;
+    const productId = parseInt(req.params.productId, 10);
+    if (!Number.isFinite(productId) || productId <= 0) {
+      return res.status(400).json({ success: false, message: 'Invalid product ID' });
+    }
+    conn = await pool.getConnection();
+    await conn.query(
+      'DELETE FROM user_wishlists WHERE user_id = ? AND product_id = ?',
+      [userId, productId]
+    );
+    conn.release();
+    res.json({ success: true, message: 'Removed from wishlist' });
+  } catch (err) {
+    if (conn) { try { conn.release(); } catch (_) {} }
+    console.error('Remove from wishlist error:', err);
+    res.status(500).json({ success: false, message: 'Failed to remove from wishlist' });
+  }
+});
+
+// ==================== END USER AUTHENTICATION & PROFILE SYSTEM ====================
 
 
+// ==================== ORDERS & CHECKOUT SYSTEM ====================
 
+const parseOrderRow = (o) => {
+  if (!o) return o;
+  const parsed = { ...o };
+  for (const key of ['shipping_address','customer_info','items','product_details','tax_details']) {
+    if (parsed[key] && typeof parsed[key] === 'string') {
+      try { parsed[key] = JSON.parse(parsed[key]); } catch (_) {}
+    }
+  }
+  const taxRate = o.tax_rate != null ? parseFloat(o.tax_rate) : null;
+  const totals = {
+    subtotal: parseFloat(o.subtotal || 0),
+    shipping: parseFloat(o.shipping || 0),
+    tax: parseFloat(o.tax || 0),
+    discount: parseFloat(o.discount || 0),
+    total: parseFloat(o.total || 0),
+    taxRate,
+    taxDetails: parsed.tax_details || null,
+    currency: o.currency || 'EUR',
+  };
+  parsed.totals = totals;
+  parsed.customer = parsed.customer_info || {};
+  parsed.shippingAddress = parsed.shipping_address || {};
+  return parsed;
+};
+
+async function ensurePendingStripeCheckoutsSchema(connection) {
+  await connection.query(`
+    CREATE TABLE IF NOT EXISTS stripe_pending_checkouts (
+      order_id VARCHAR(100) NOT NULL PRIMARY KEY,
+      session_id VARCHAR(255) NOT NULL UNIQUE,
+      order_data LONGTEXT NOT NULL,
+      created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+    )
+  `);
+}
+
+// ==================== STRIPE TAX (VAT) SUPPORT ====================
+// Stripe Tax uses an origin address and tax codes configured in the Stripe
+// Dashboard (Settings -> Tax). Product prices are treated as VAT-exclusive.
+const STRIPE_SHIPPING_TAX_CODE = process.env.STRIPE_SHIPPING_TAX_CODE || 'txcd_92010001';
+// Product tax code for the goods sold (physical products). Defaults to the
+// Stripe category "General - Tangible Goods" so the physical-goods treatment is
+// explicit instead of relying on the account-wide default.
+const STRIPE_PRODUCT_TAX_CODE = process.env.STRIPE_PRODUCT_TAX_CODE || 'txcd_99999999';
+
+// Countries Stripe Checkout can collect a shipping address for.
+const STRIPE_ALLOWED_SHIPPING_COUNTRIES = [
+  'AC','AD','AE','AF','AG','AI','AL','AM','AO','AQ','AR','AT','AU','AW','AX','AZ','BA','BB','BD','BE','BF','BG','BH','BI','BJ','BL','BM','BN','BO','BQ','BR','BS','BT','BV','BW','BY','BZ',
+  'CA','CD','CF','CG','CH','CI','CK','CL','CM','CN','CO','CR','CV','CW','CY','CZ','DE','DJ','DK','DM','DO','DZ','EC','EE','EG','EH','ER','ES','ET','FI','FJ','FK','FO','FR',
+  'GA','GB','GD','GE','GF','GG','GH','GI','GL','GM','GN','GP','GQ','GR','GS','GT','GU','GW','GY','HK','HN','HR','HT','HU','ID','IE','IL','IM','IN','IO','IQ','IS','IT',
+  'JE','JM','JO','JP','KE','KG','KH','KI','KM','KN','KR','KW','KY','KZ','LA','LB','LC','LI','LK','LR','LS','LT','LU','LV','LY',
+  'MA','MC','MD','ME','MF','MG','MK','ML','MM','MN','MO','MQ','MR','MS','MT','MU','MV','MW','MX','MY','MZ','NA','NC','NE','NG','NI','NL','NO','NP','NR','NU','NZ',
+  'OM','PA','PE','PF','PG','PH','PK','PL','PM','PN','PR','PS','PT','PY','QA','RE','RO','RS','RU','RW','SA','SB','SC','SE','SG','SH','SI','SJ','SK','SL','SM','SN','SO','SR','SS','ST','SV','SX','SZ',
+  'TA','TC','TD','TF','TG','TH','TJ','TK','TL','TM','TN','TO','TR','TT','TV','TW','TZ','UA','UG','US','UY','UZ','VA','VC','VE','VG','VN','VU','WF','WS','XK','YE','YT','ZA','ZM','ZW','ZZ'
+];
+
+function isStripeTaxEnabled() {
+  return String(process.env.STRIPE_TAX_ENABLED ?? 'true').toLowerCase() !== 'false';
+}
+
+// Log a single warning when Stripe Tax reports that nothing is being collected
+// (usually a missing origin address or tax registration for this environment).
+let stripeTaxNotCollectingWarned = false;
+
+function roundMoney(value) {
+  return Math.round((Number(value) || 0) * 100) / 100;
+}
+
+function toCents(value) {
+  return Math.max(Math.round((Number(value) || 0) * 100), 0);
+}
+
+// Mirrors the client-side custom product id normalisation so that
+// product-restricted promo codes keep working on the server.
+function normalizePromoProductId(rawId) {
+  if (rawId === null || typeof rawId === 'undefined' || rawId === '') return null;
+  const idStr = String(rawId).trim();
+  const customMatch = idStr.match(/^custom-(\d+)-\d+$/);
+  if (customMatch) return customMatch[1];
+  if (/^custom-\d+$/.test(idStr)) return null;
+  return idStr;
+}
+
+// Build trusted order lines from the server's own view of the cart.
+function buildTrustedOrderLines(items = []) {
+  const list = Array.isArray(items) ? items : [];
+  return list.map((it, idx) => {
+    const unitAmount = Number(it?.discounted_price ?? it?.price ?? 0) || 0;
+    const quantity = Math.max(Number(it?.quantity ?? 1) || 1, 1);
+    const lineTotal = roundMoney(unitAmount * quantity);
+    return {
+      reference: String(it?.sku || it?.product_id || it?.id || `item_${idx}`).slice(0, 100),
+      name: String(it?.product_name || it?.name || 'Custom Product').slice(0, 250),
+      description: it?.sku ? `SKU: ${it.sku}` : undefined,
+      productId: it?.product_id ?? it?.product?.id ?? it?.id ?? null,
+      unitAmount,
+      quantity,
+      lineTotal,
+    };
+  });
+}
+
+// Recompute the money breakdown from cart items + a validated promo record.
+// Never trusts client-submitted subtotal / discount / total values.
+function computeTrustedOrderBreakdown(items = [], promoRecord = null, shippingAmount = 0) {
+  const lines = buildTrustedOrderLines(items);
+  const subtotal = roundMoney(lines.reduce((sum, line) => sum + line.lineTotal, 0));
+
+  let discount = 0;
+  if (promoRecord) {
+    const applicableBase = promoRecord.product_id
+      ? lines
+          .filter((line) => String(normalizePromoProductId(line.productId)) === String(promoRecord.product_id))
+          .reduce((sum, line) => sum + line.lineTotal, 0)
+      : subtotal;
+    const value = Number(promoRecord.value) || 0;
+    if (promoRecord.type === 'percentage') discount = applicableBase * (value / 100);
+    else if (promoRecord.type === 'fixed') discount = value;
+    discount = Math.min(Math.max(discount, 0), applicableBase);
+  }
+
+  return {
+    lines,
+    subtotal,
+    discount: roundMoney(discount),
+    shipping: roundMoney(Math.max(Number(shippingAmount) || 0, 0)),
+  };
+}
+
+// Look up a promo code in the database and confirm it is currently usable.
+async function loadValidPromoRecord(code, { userId = null, productIds = [] } = {}) {
+  if (!code) return null;
+  const conn = await pool.getConnection();
+  try {
+    const [rows] = await conn.query(
+      'SELECT * FROM promo_codes WHERE code = ? AND is_active = 1 LIMIT 1',
+      [String(code).toUpperCase().trim()]
+    );
+    if (rows.length === 0) return null;
+    const promo = rows[0];
+    const now = new Date();
+    if (promo.valid_from && new Date(promo.valid_from) > now) return null;
+    if (promo.valid_until && new Date(promo.valid_until) < now) return null;
+    if (promo.usage_limit !== null && promo.used_count >= promo.usage_limit) return null;
+    if (promo.user_specific && promo.user_id && (!userId || String(userId) !== String(promo.user_id))) return null;
+    if (promo.product_id) {
+      const ids = (Array.isArray(productIds) ? productIds : [])
+        .map(normalizePromoProductId)
+        .filter(Boolean)
+        .map(String);
+      if (!ids.includes(String(promo.product_id))) return null;
+    }
+    return { ...promo, value: Number(promo.value) || 0 };
+  } finally {
+    conn.release();
+  }
+}
+
+// Distribute the discount across product lines (proportional, last line absorbs
+// the rounding remainder) so Stripe Tax is calculated on the discounted base.
+function distributeDiscountAcrossLines(lines, discount) {
+  const totals = lines.map((line) => line.lineTotal);
+  const sum = totals.reduce((acc, value) => acc + value, 0);
+  if (!(discount > 0) || sum <= 0) return totals;
+
+  let remaining = Math.min(discount, sum);
+  return totals.map((lineTotal, idx) => {
+    if (remaining <= 0) return lineTotal;
+    const share = idx === totals.length - 1 ? remaining : roundMoney(discount * (lineTotal / sum));
+    const applied = Math.min(share, lineTotal, remaining);
+    remaining = roundMoney(remaining - applied);
+    return roundMoney(lineTotal - applied);
+  });
+}
+
+function buildStripeTaxAddress(address = {}) {
+  if (!address || typeof address !== 'object') return null;
+  const country = String(address.country || address.countryCode || '').trim().toUpperCase();
+  if (country.length !== 2) return null;
+
+  const out = { country };
+  const line1 = String(address.line1 || address.address || '').trim();
+  if (line1) out.line1 = line1.slice(0, 200);
+  const city = String(address.city || '').trim();
+  if (city) out.city = city.slice(0, 100);
+  const postal = String(address.postal_code || address.zip || address.zip_code || '').trim();
+  if (postal) out.postal_code = postal.slice(0, 20);
+  const state = String(address.state || '').trim();
+  if (state) out.state = state.slice(0, 100);
+  return out;
+}
+
+// Build a Stripe `shipping` object from the address entered on our own checkout
+// page. Stripe Checkout only prefills its shipping fields from a Customer's saved
+// shipping address, so this is what makes the Stripe page follow our form.
+function buildStripeShipping(shippingAddress = {}) {
+  if (!shippingAddress || typeof shippingAddress !== 'object') return null;
+  const country = String(shippingAddress.country || '').trim().toUpperCase();
+  if (country.length !== 2) return null;
+  const name = String(shippingAddress.name || '').trim();
+  if (!name) return null;
+
+  const address = { country };
+  const line1 = String(shippingAddress.line1 || '').trim();
+  if (line1) address.line1 = line1.slice(0, 200);
+  const line2 = String(shippingAddress.line2 || '').trim();
+  if (line2) address.line2 = line2.slice(0, 200);
+  const city = String(shippingAddress.city || '').trim();
+  if (city) address.city = city.slice(0, 100);
+  const state = String(shippingAddress.state || '').trim();
+  if (state) address.state = state.slice(0, 100);
+  const postal = String(shippingAddress.postal_code || shippingAddress.zip || '').trim();
+  if (postal) address.postal_code = postal.slice(0, 20);
+
+  const shipping = { name: name.slice(0, 200), address };
+  const phone = String(shippingAddress.phone || '').trim();
+  if (phone) shipping.phone = phone.slice(0, 30);
+  return shipping;
+}
+
+// Reuse the Stripe Customer for this email when one exists, otherwise create it,
+// and store the shipping address so Checkout prefills the same country/address.
+async function resolveStripeCustomerForShipping(email, name, shipping) {
+  if (!stripe) return null;
+  const cleanEmail = String(email || '').trim().toLowerCase();
+  if (!cleanEmail && !shipping) return null;
+
+  const payload = {};
+  if (cleanEmail) payload.email = cleanEmail;
+  if (name) payload.name = String(name).slice(0, 200);
+  if (shipping) payload.shipping = shipping;
+  if (!Object.keys(payload).length) return null;
+
+  try {
+    let customerId = null;
+    if (cleanEmail) {
+      const existing = await stripe.customers.list({ email: cleanEmail, limit: 1 });
+      if (existing && existing.data && existing.data.length) customerId = existing.data[0].id;
+    }
+    if (customerId) {
+      await stripe.customers.update(customerId, payload);
+      return customerId;
+    }
+    const created = await stripe.customers.create(payload);
+    return created.id;
+  } catch (err) {
+    console.warn('Stripe customer prefill skipped:', err.message);
+    return null;
+  }
+}
+
+// Ask Stripe Tax to calculate VAT for a trusted breakdown.
+// Returns { available: false, reason } when Stripe cannot calculate yet.
+async function calculateStripeTaxForBreakdown(breakdown, currency, address) {
+  const taxAddress = buildStripeTaxAddress(address);
+  if (!taxAddress) return { available: false, reason: 'address_required' };
+  if (!stripe) return { available: false, reason: 'stripe_unavailable' };
+  if (!isStripeTaxEnabled()) return { available: false, reason: 'tax_disabled' };
+
+  const discountedLineTotals = distributeDiscountAcrossLines(breakdown.lines, breakdown.discount);
+  const lineItems = breakdown.lines
+    .map((line, idx) => ({
+      amount: toCents(discountedLineTotals[idx]),
+      quantity: 1,
+      // References must be unique across line items.
+      reference: `${String(line.reference || 'item').slice(0, 60)}_${idx}`,
+      tax_behavior: 'exclusive',
+      ...(STRIPE_PRODUCT_TAX_CODE ? { tax_code: STRIPE_PRODUCT_TAX_CODE } : {}),
+    }))
+    .filter((li) => li.amount > 0);
+
+  if (lineItems.length === 0) return { available: false, reason: 'nothing_taxable' };
+
+  const params = {
+    currency: String(currency || 'eur').toLowerCase(),
+    line_items: lineItems,
+    customer_details: { address: taxAddress, address_source: 'shipping' },
+  };
+  if (breakdown.shipping > 0) {
+    params.shipping_cost = {
+      amount: toCents(breakdown.shipping),
+      tax_behavior: 'exclusive',
+      tax_code: STRIPE_SHIPPING_TAX_CODE,
+    };
+  }
+
+  const calculation = await stripe.tax.calculations.create(params);
+  const taxAmount = roundMoney((calculation.tax_amount_exclusive || 0) / 100);
+  const shippingTax = roundMoney((calculation.shipping_cost?.amount_tax || 0) / 100);
+  const taxBreakdown = (calculation.tax_breakdown || []).map((t) => ({
+    amount: roundMoney((t?.amount || 0) / 100),
+    rate: t?.tax_rate_details?.percentage_decimal ?? null,
+    taxType: t?.tax_rate_details?.tax_type ?? null,
+    taxability: t?.taxability_reason ?? null,
+    jurisdiction: t?.jurisdiction?.country ?? null,
+  }));
+
+  const numericRates = taxBreakdown
+    .map((t) => Number(t.rate))
+    .filter((n) => Number.isFinite(n) && n > 0);
+  const taxableBase = roundMoney(breakdown.subtotal - breakdown.discount + breakdown.shipping);
+  let taxRate = null;
+  if (numericRates.length === 1) taxRate = numericRates[0];
+  else if (taxableBase > 0 && taxAmount > 0) taxRate = Math.round((taxAmount / taxableBase) * 10000) / 100;
+
+  const collecting = taxBreakdown.some((t) => t.taxability === 'standard_rated'
+    || t.taxability === 'reduced_rated' || t.taxability === 'zero_rated');
+
+  if (!collecting && !stripeTaxNotCollectingWarned) {
+    stripeTaxNotCollectingWarned = true;
+    console.warn('[stripe-tax] Stripe returned no tax ("not_collecting"). Check that Stripe Tax has an active registration for the destination in THIS environment — test mode and live mode tax registrations are configured separately.');
+  }
+
+  return {
+    available: true,
+    source: 'stripe_tax',
+    currency: String(currency || 'EUR').toUpperCase(),
+    subtotal: breakdown.subtotal,
+    discount: breakdown.discount,
+    shipping: breakdown.shipping,
+    taxAmount,
+    shippingTax,
+    taxRate,
+    collecting,
+    taxBreakdown,
+    total: roundMoney(breakdown.subtotal - breakdown.discount + breakdown.shipping + taxAmount),
+  };
+}
+
+// Extract the authoritative money values from a paid Stripe Checkout Session.
+function extractStripeSessionTotals(session) {
+  const td = session?.total_details || {};
+  const amountSubtotal = typeof session?.amount_subtotal === 'number' ? session.amount_subtotal : null;
+  const amountTotal = typeof session?.amount_total === 'number' ? session.amount_total : null;
+  const shippingCents = Number(td.amount_shipping || 0);
+  const discountCents = Number(td.amount_discount || 0);
+  const taxCents = Number(td.amount_tax || 0);
+  const breakdownTaxes = td?.breakdown?.taxes || [];
+
+  let taxRate = null;
+  const rates = breakdownTaxes
+    .map((t) => Number(t?.rate?.percentage))
+    .filter((n) => Number.isFinite(n) && n > 0);
+  if (rates.length === 1) taxRate = rates[0];
+  else if (rates.length > 1) taxRate = Math.round(rates.reduce((sum, n) => sum + n, 0) * 100) / 100;
+  if (taxRate == null) {
+    const baseCents = (amountSubtotal || 0) - discountCents + shippingCents;
+    taxRate = baseCents > 0 ? Math.round((taxCents / baseCents) * 10000) / 100 : (taxCents === 0 ? 0 : null);
+  }
+
+  return {
+    subtotal: amountSubtotal != null ? roundMoney(amountSubtotal / 100) : null,
+    shipping: roundMoney(shippingCents / 100),
+    discount: roundMoney(discountCents / 100),
+    tax: roundMoney(taxCents / 100),
+    total: amountTotal != null ? roundMoney(amountTotal / 100) : null,
+    taxRate,
+    currency: String(session?.currency || 'eur').toUpperCase(),
+    taxDetails: {
+      source: 'stripe_checkout_session',
+      breakdown: breakdownTaxes.map((t) => ({
+        amount: roundMoney((t?.amount || 0) / 100),
+        rate: t?.rate?.percentage ?? null,
+        taxability_reason: t?.taxability_reason ?? null,
+        country: t?.rate?.country ?? null,
+      })),
+    },
+  };
+}
+
+async function finalizePaidStripeSession(session) {
+  if (!session?.id || session.payment_status !== 'paid') {
+    throw new Error('Stripe session is not paid');
+  }
+
+  const orderId = String(session.metadata?.order_id || '');
+  if (!orderId) throw new Error('Stripe session is missing its order reference');
+
+  const connection = await pool.getConnection();
+  try {
+    await ensurePendingStripeCheckoutsSchema(connection);
+    await connection.beginTransaction();
+
+    const [pendingRows] = await connection.query(
+      'SELECT order_data FROM stripe_pending_checkouts WHERE order_id = ? AND session_id = ? FOR UPDATE',
+      [orderId, session.id]
+    );
+    const paymentId = session.id;
+
+    if (pendingRows.length === 0) {
+      const [existingRows] = await connection.query(
+        'SELECT payment_id, subtotal, shipping, tax, discount, total, currency, tax_rate FROM orders WHERE order_id = ? LIMIT 1',
+        [orderId]
+      );
+      if (existingRows.length > 0 && existingRows[0].payment_id === paymentId) {
+        await connection.query('UPDATE orders SET status = ?, payment_status = ?, updated_at = NOW() WHERE order_id = ?', [
+          'paid', 'paid', orderId
+        ]);
+        await connection.commit();
+        const row = existingRows[0];
+        return {
+          orderId,
+          alreadyFinalized: true,
+          totals: {
+            subtotal: Number(row.subtotal || 0),
+            shipping: Number(row.shipping || 0),
+            tax: Number(row.tax || 0),
+            discount: Number(row.discount || 0),
+            total: Number(row.total || 0),
+            currency: String(row.currency || 'EUR').toUpperCase(),
+            taxRate: row.tax_rate != null ? Number(row.tax_rate) : null,
+          },
+        };
+      }
+      throw new Error('No matching pending checkout was found');
+    }
+
+    const data = JSON.parse(pendingRows[0].order_data);
+    const name = data.name || null;
+
+    // Stripe's paid session is the source of truth for the ordered amounts.
+    const sessionTotals = extractStripeSessionTotals(session);
+    const pendingTotals = data.totals || {};
+    const subtotal = sessionTotals.subtotal != null ? sessionTotals.subtotal : roundMoney(pendingTotals.subtotal || 0);
+    const shipping = sessionTotals.shipping;
+    const discount = sessionTotals.discount;
+    const tax = sessionTotals.tax;
+    const total = sessionTotals.total != null
+      ? sessionTotals.total
+      : roundMoney(subtotal - discount + shipping + tax);
+    const taxRate = sessionTotals.taxRate != null
+      ? sessionTotals.taxRate
+      : (pendingTotals.taxRate != null ? Number(pendingTotals.taxRate) : null);
+    const currency = sessionTotals.currency || String(data.currency || 'EUR').toUpperCase();
+
+    await connection.query(
+      `INSERT INTO orders (order_id, user_id, customer_name, customer_email, customer_phone, customer_country,
+                           status, payment_method, payment_status, payment_id, subtotal, shipping, tax, discount,
+                           total, currency, tax_rate, tax_details,
+                           shipping_method, shipping_address, customer_info, items, promo_code)
+       VALUES (?, ?, ?, ?, ?, ?, 'paid', 'stripe', 'paid', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON DUPLICATE KEY UPDATE
+         status = IF(payment_id = VALUES(payment_id), 'paid', status),
+         payment_status = IF(payment_id = VALUES(payment_id), 'paid', payment_status),
+         updated_at = IF(payment_id = VALUES(payment_id), NOW(), updated_at)`,
+      [
+        orderId, data.userId || null, name, data.customer?.email || null,
+        data.customer?.phone || null, data.customer?.country || null, paymentId,
+        subtotal, shipping, tax, discount, total, currency,
+        taxRate != null ? taxRate : null,
+        sessionTotals.taxDetails ? JSON.stringify(sessionTotals.taxDetails) : null,
+        data.shippingMethod || null,
+        data.shippingAddress ? JSON.stringify(data.shippingAddress) : null,
+        data.customer ? JSON.stringify(data.customer) : null,
+        data.items ? JSON.stringify(data.items) : null,
+        data.promoCode || null,
+      ]
+    );
+
+    const [savedRows] = await connection.query(
+      'SELECT payment_id FROM orders WHERE order_id = ? LIMIT 1',
+      [orderId]
+    );
+    if (!savedRows.length || savedRows[0].payment_id !== paymentId) {
+      throw new Error('Order reference already belongs to another payment');
+    }
+
+    await connection.query('DELETE FROM stripe_pending_checkouts WHERE order_id = ?', [orderId]);
+    await connection.commit();
+
+    // Realtime: alert connected admin panels that a new order has arrived
+    io.emit('order_created', {
+      orderId,
+      status: 'paid',
+      timestamp: new Date().toISOString()
+    });
+
+    // Send order emails exactly once per finalized paid order. Failures are
+    // logged but never break the payment/checkout response:
+    //  - admin new-order notification: sent immediately
+    //  - customer order confirmation: sent 2s later, after the order row is
+    //    guaranteed to be committed and visible
+    try {
+      const emailCustomer = data.customer || {};
+      const customerInfo = {
+        firstName: emailCustomer.firstName || data.name || '',
+        lastName: emailCustomer.lastName || '',
+        email: emailCustomer.email || '',
+        phone: emailCustomer.phone || '',
+        address: emailCustomer.address || emailCustomer.shippingAddress || '',
+        city: emailCustomer.city || '',
+        country: emailCustomer.country || '',
+      };
+      const emailItems = Array.isArray(data.items) ? data.items : [];
+      const emailTotals = { subtotal, shipping, tax, discount, total, currency };
+
+      sendAdminNewOrderEmail(orderId, customerInfo, emailItems, emailTotals)
+        .then((ok) => {
+          if (!ok) console.warn(`⚠️ Admin new order email was not delivered for order #${orderId}`);
+        });
+
+      if (customerInfo.email) {
+        setTimeout(() => {
+          sendOrderConfirmationEmail(orderId, customerInfo, emailItems, emailTotals)
+            .then((ok) => {
+              if (!ok) console.warn(`⚠️ Order confirmation email was not delivered for order #${orderId}`);
+            });
+        }, 2000);
+      } else {
+        console.warn(`⚠️ Order #${orderId} confirmation email skipped: customer email missing`);
+      }
+    } catch (emailErr) {
+      console.error('Order email dispatch error:', emailErr?.message || emailErr);
+    }
+
+    return {
+      orderId,
+      totals: { subtotal, shipping, tax, discount, total, currency, taxRate },
+    };
+  } catch (error) {
+    try { await connection.rollback(); } catch (_) {}
+    throw error;
+  } finally {
+    connection.release();
+  }
+}
+
+app.post('/api/stripe/webhook', async (req, res) => {
+  if (!stripe || !process.env.STRIPE_WEBHOOK_SECRET) {
+    return res.status(503).json({ success: false, message: 'Stripe webhook is not configured' });
+  }
+
+  let event;
+  try {
+    event = stripe.webhooks.constructEvent(
+      req.body,
+      req.headers['stripe-signature'],
+      process.env.STRIPE_WEBHOOK_SECRET
+    );
+  } catch (error) {
+    return res.status(400).send(`Webhook signature verification failed: ${error.message}`);
+  }
+
+  try {
+    if (event.type === 'checkout.session.completed' || event.type === 'checkout.session.async_payment_succeeded') {
+      await finalizePaidStripeSession(event.data.object);
+    } else if (event.type === 'checkout.session.expired') {
+      const connection = await pool.getConnection();
+      try {
+        await ensurePendingStripeCheckoutsSchema(connection);
+        await connection.query('DELETE FROM stripe_pending_checkouts WHERE session_id = ?', [event.data.object.id]);
+      } finally {
+        connection.release();
+      }
+    }
+    res.json({ received: true });
+  } catch (error) {
+    console.error('Stripe webhook order finalization error:', error);
+    res.status(500).json({ success: false, message: 'Failed to finalize paid order' });
+  }
+});
+
+app.post('/api/confirm-checkout-session', async (req, res) => {
+  try {
+    if (!stripe) return res.status(503).json({ success: false, message: 'Stripe payments are unavailable' });
+    const sessionId = String(req.body?.sessionId || '');
+    if (!sessionId.startsWith('cs_')) {
+      return res.status(400).json({ success: false, message: 'Valid Stripe session ID required' });
+    }
+
+    const session = await stripe.checkout.sessions.retrieve(sessionId);
+    if (session.payment_status !== 'paid') {
+      return res.status(409).json({ success: false, message: 'Payment has not been completed' });
+    }
+
+    const result = await finalizePaidStripeSession(session);
+    res.json({ success: true, orderId: result.orderId, totals: result.totals });
+  } catch (error) {
+    console.error('Confirm Stripe checkout error:', error);
+    res.status(500).json({ success: false, message: 'Unable to confirm payment' });
+  }
+});
+
+app.get('/api/orders', async (req, res) => {
+  let conn;
+  try {
+    const authHeader = req.headers.authorization || req.headers.Authorization || '';
+    let filterByUserId = null;
+    let isAdmin = false;
+    if (authHeader.startsWith('Bearer ')) {
+      try {
+        const decoded = jwt.verify(authHeader.slice(7), JWT_SECRET);
+        if (decoded.type === 'admin') {
+          isAdmin = true;
+        } else if (decoded.type === 'user') {
+          filterByUserId = decoded.userId;
+        }
+      } catch (_) {}
+    }
+    if (!isAdmin && !filterByUserId && hasAdminSession(req)) {
+      isAdmin = true;
+    }
+    conn = await pool.getConnection();
+    let rows;
+    const paidStripeFilter = "(LOWER(COALESCE(payment_method, '')) <> 'stripe' OR LOWER(COALESCE(payment_status, '')) IN ('paid', 'succeeded'))";
+    if (isAdmin) {
+      [rows] = await conn.query(`SELECT * FROM orders WHERE ${paidStripeFilter} ORDER BY created_at DESC`);
+    } else if (filterByUserId) {
+      [rows] = await conn.query(
+        `SELECT * FROM orders WHERE user_id = ? AND ${paidStripeFilter} ORDER BY created_at DESC`,
+        [filterByUserId]
+      );
+    } else {
+      conn.release();
+      return res.status(401).json({ success: false, message: 'Authentication required' });
+    }
+    conn.release();
+    const orders = rows.map(parseOrderRow);
+    res.json({ success: true, orders });
+  } catch (err) {
+    if (conn) { try { conn.release(); } catch (_) {} }
+    console.error('List orders error:', err);
+    res.status(500).json({ success: false, message: 'Failed to load orders' });
+  }
+});
+
+app.get('/api/orders/:orderId', async (req, res) => {
+  let conn;
+  try {
+    const orderId = String(req.params.orderId || '');
+    if (!orderId) return res.status(400).json({ success: false, message: 'Order ID required' });
+    conn = await pool.getConnection();
+    const [rows] = await conn.query(
+      `SELECT * FROM orders
+       WHERE order_id = ?
+         AND (LOWER(COALESCE(payment_method, '')) <> 'stripe'
+              OR LOWER(COALESCE(payment_status, '')) IN ('paid', 'succeeded'))
+       LIMIT 1`,
+      [orderId]
+    );
+    if (rows.length === 0) {
+      conn.release();
+      return res.status(404).json({ success: false, message: 'Order not found' });
+    }
+    conn.release();
+    res.json({ success: true, order: parseOrderRow(rows[0]) });
+  } catch (err) {
+    if (conn) { try { conn.release(); } catch (_) {} }
+    console.error('Get order error:', err);
+    res.status(500).json({ success: false, message: 'Failed to load order' });
+  }
+});
+
+app.get('/api/orders/:orderId/status', requireAdminAuth, async (req, res) => {
+  let conn;
+  try {
+    const orderId = String(req.params.orderId || '');
+    conn = await pool.getConnection();
+    const [rows] = await conn.query('SELECT status FROM orders WHERE order_id = ? LIMIT 1', [orderId]);
+    if (rows.length === 0) {
+      conn.release();
+      return res.status(404).json({ success: false, message: 'Order not found' });
+    }
+    conn.release();
+    res.json({ success: true, status: rows[0].status });
+  } catch (err) {
+    if (conn) { try { conn.release(); } catch (_) {} }
+    res.status(500).json({ success: false, message: err.message });
+  }
+});
+
+app.put('/api/orders/:orderId/status', requireAdminAuth, async (req, res) => {
+  let conn;
+  try {
+    const orderId = String(req.params.orderId || '');
+    const { status } = req.body || {};
+    const allowed = ['pending','paid','processing','shipped','delivered','cancelled','refunded'];
+    // The admin UI sends values like "Delivered"; normalise to the lowercase canonical stored value.
+    const normalizedStatus = String(status || '').trim().toLowerCase();
+    if (!normalizedStatus || !allowed.includes(normalizedStatus)) {
+      return res.status(400).json({ success: false, message: 'Invalid status' });
+    }
+    conn = await pool.getConnection();
+    const [existingRows] = await conn.query('SELECT status FROM orders WHERE order_id = ? LIMIT 1', [orderId]);
+    if (existingRows.length === 0) {
+      conn.release();
+      return res.status(404).json({ success: false, message: 'Order not found' });
+    }
+    const previousStatus = existingRows[0].status;
+    await conn.query(
+      'UPDATE orders SET status = ?, updated_at = NOW() WHERE order_id = ?',
+      [normalizedStatus, orderId]
+    );
+    const [ownerRows] = await conn.query(
+      `SELECT o.user_id AS auth_user_id,
+              o.customer_email AS customer_email,
+              o.customer_name AS customer_name,
+              o.tracking_number AS tracking_number,
+              up.id AS profile_id,
+              uc.email AS user_email
+         FROM orders o
+         LEFT JOIN user_profiles up ON up.user_id = o.user_id
+         LEFT JOIN user_credentials uc ON uc.user_id = up.user_id
+        WHERE o.order_id = ?
+        LIMIT 1`,
+      [orderId]
+    );
+    conn.release();
+
+    const owner = ownerRows[0] || {};
+    res.json({ success: true, message: 'Status updated', status: normalizedStatus });
+
+    // Realtime: reflect the change on the customer's profile page instantly
+    io.emit('order_updated', {
+      orderId,
+      userId: owner.profile_id ?? null,
+      authUserId: owner.auth_user_id ?? null,
+      status: normalizedStatus,
+      timestamp: new Date().toISOString()
+    });
+
+    // Email the customer about the status change (only when it actually changed)
+    if (String(previousStatus) !== normalizedStatus) {
+      const customerEmail = owner.customer_email || owner.user_email || '';
+      if (customerEmail) {
+        sendOrderStatusUpdateEmail(orderId, normalizedStatus, { email: customerEmail, firstName: owner.customer_name || '' }, owner.tracking_number || null, null)
+          .catch((err) => console.error('Order status update email error:', err?.message || err));
+      } else {
+        console.warn(`⚠️ Order #${orderId} status email skipped: customer email missing`);
+      }
+    }
+  } catch (err) {
+    if (conn) { try { conn.release(); } catch (_) {} }
+    res.status(500).json({ success: false, message: err.message });
+  }
+});
+
+app.get('/api/orders/:orderId/estimated-delivery', requireAdminAuth, async (req, res) => {
+  let conn;
+  try {
+    const orderId = String(req.params.orderId || '');
+    conn = await pool.getConnection();
+    const [rows] = await conn.query(
+      'SELECT estimated_delivery, tracking_number, tracking_url, status FROM orders WHERE order_id = ? LIMIT 1',
+      [orderId]
+    );
+    if (rows.length === 0) { conn.release(); return res.status(404).json({ success: false, message: 'Order not found' }); }
+    conn.release();
+    res.json({ success: true, estimated_delivery: rows[0].estimated_delivery, tracking_number: rows[0].tracking_number, tracking_url: rows[0].tracking_url, status: rows[0].status });
+  } catch (err) {
+    if (conn) { try { conn.release(); } catch (_) {} }
+    res.status(500).json({ success: false, message: err.message });
+  }
+});
+
+app.put('/api/orders/:orderId/estimated-delivery', requireAdminAuth, async (req, res) => {
+  let conn;
+  try {
+    const orderId = String(req.params.orderId || '');
+    const body = req.body || {};
+    // The admin UI sends `estimated_delivery_date`; older callers sent `estimated_delivery`.
+    const hasDelivery = body.estimated_delivery_date !== undefined || body.estimated_delivery !== undefined;
+    const estimatedDelivery = body.estimated_delivery_date !== undefined ? body.estimated_delivery_date : body.estimated_delivery;
+    const { tracking_number, tracking_url } = body;
+    if (!hasDelivery && tracking_number === undefined && tracking_url === undefined) {
+      return res.status(400).json({ success: false, message: 'No fields to update' });
+    }
+    conn = await pool.getConnection();
+
+    // The orders table can expose either column name depending on how it was provisioned.
+    const [colRows] = await conn.query(
+      `SELECT COLUMN_NAME FROM INFORMATION_SCHEMA.COLUMNS
+        WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'orders'
+          AND COLUMN_NAME IN ('estimated_delivery_date','estimated_delivery')`
+    );
+    const colSet = new Set((colRows || []).map((r) => r.COLUMN_NAME));
+    const deliveryColumns = ['estimated_delivery_date', 'estimated_delivery'].filter((c) => colSet.has(c));
+
+    const [existingRows] = await conn.query(
+      `SELECT status${deliveryColumns.length ? `, ${deliveryColumns[0]} AS current_delivery` : ''}
+         FROM orders WHERE order_id = ? LIMIT 1`,
+      [orderId]
+    );
+    if (existingRows.length === 0) {
+      conn.release();
+      return res.status(404).json({ success: false, message: 'Order not found' });
+    }
+    const previousDelivery = existingRows[0].current_delivery ?? null;
+
+    const sets = [];
+    const values = [];
+    if (hasDelivery) {
+      for (const col of deliveryColumns) {
+        sets.push(`${col} = ?`);
+        values.push(estimatedDelivery || null);
+      }
+    }
+    if (tracking_number !== undefined) { sets.push('tracking_number = ?'); values.push(tracking_number || null); }
+    if (tracking_url !== undefined) { sets.push('tracking_url = ?'); values.push(tracking_url || null); }
+    if (sets.length === 0) {
+      conn.release();
+      return res.status(400).json({ success: false, message: 'No fields to update' });
+    }
+
+    values.push(orderId);
+    await conn.query(`UPDATE orders SET ${sets.join(', ')}, updated_at = NOW() WHERE order_id = ?`, values);
+
+    const [ownerRows] = await conn.query(
+      `SELECT o.user_id AS auth_user_id,
+              o.customer_email AS customer_email,
+              o.customer_name AS customer_name,
+              o.tracking_number AS tracking_number,
+              up.id AS profile_id,
+              uc.email AS user_email
+         FROM orders o
+         LEFT JOIN user_profiles up ON up.user_id = o.user_id
+         LEFT JOIN user_credentials uc ON uc.user_id = up.user_id
+        WHERE o.order_id = ?
+        LIMIT 1`,
+      [orderId]
+    );
+    conn.release();
+
+    const owner = ownerRows[0] || {};
+    res.json({ success: true, message: 'Delivery info updated' });
+
+    // Realtime: notify the customer about delivery / tracking changes
+    io.emit('order_updated', {
+      orderId,
+      userId: owner.profile_id ?? null,
+      authUserId: owner.auth_user_id ?? null,
+      estimated_delivery_date: hasDelivery ? (estimatedDelivery || null) : previousDelivery,
+      tracking_number: tracking_number !== undefined ? (tracking_number || null) : (owner.tracking_number || null),
+      timestamp: new Date().toISOString()
+    });
+
+    // Email the customer when the estimated delivery date actually changed
+    if (hasDelivery && String(previousDelivery || '') !== String(estimatedDelivery || '')) {
+      const customerEmail = owner.customer_email || owner.user_email || '';
+      if (customerEmail) {
+        sendEstimatedDeliveryUpdateEmail(orderId, { email: customerEmail, firstName: owner.customer_name || '' }, estimatedDelivery || null)
+          .catch((err) => console.error('Estimated delivery update email error:', err?.message || err));
+      } else {
+        console.warn(`⚠️ Order #${orderId} delivery email skipped: customer email missing`);
+      }
+    }
+  } catch (err) {
+    if (conn) { try { conn.release(); } catch (_) {} }
+    res.status(500).json({ success: false, message: err.message });
+  }
+});
+
+// Preview the VAT that Stripe Tax would apply for the current cart, discount,
+// shipping and customer address. Used by the website order summary.
+app.post('/api/calculate-tax', async (req, res) => {
+  try {
+    const { items, currency, address, customer, shipping, promoCode } = req.body || {};
+    const currUpper = String(currency || 'EUR').toUpperCase();
+
+    let userId = null;
+    try {
+      const authHeader = req.headers.authorization || req.headers.Authorization || '';
+      if (authHeader.startsWith('Bearer ')) {
+        const decoded = jwt.verify(authHeader.slice(7), JWT_SECRET);
+        if (decoded.type === 'user') userId = decoded.userId;
+      }
+    } catch (_) {}
+
+    // Recompute the money values from trusted server data (never trust the client).
+    const productIds = (items || []).map((it) => it?.product_id ?? it?.product?.id ?? it?.id);
+    const promoRecord = promoCode ? await loadValidPromoRecord(promoCode, { userId, productIds }) : null;
+    const breakdown = computeTrustedOrderBreakdown(items, promoRecord, Number(shipping) || 0);
+
+    const base = {
+      success: true,
+      currency: currUpper,
+      subtotal: breakdown.subtotal, // VAT exclusive
+      discount: breakdown.discount,
+      shipping: breakdown.shipping,
+    };
+
+    if (!breakdown.lines.length) {
+      return res.json({ ...base, available: false, reason: 'empty_cart' });
+    }
+
+    const result = await calculateStripeTaxForBreakdown(breakdown, currUpper, address || customer || {});
+    return res.json({ ...base, ...result });
+  } catch (error) {
+    console.error('Calculate tax error:', error);
+    res.status(500).json({
+      success: false,
+      available: false,
+      reason: 'calculation_failed',
+      message: 'Unable to calculate tax',
+    });
+  }
+});
+
+app.post('/api/create-checkout-session', async (req, res) => {
+  let conn;
+  try {
+    if (!stripe) {
+      return res.status(503).json({ success: false, message: 'Stripe payments are unavailable' });
+    }
+
+    const { items, currency, customer, shippingMethod, shipping, successUrl, cancelUrl, promoCode, shippingAddress: shippingAddressInput } = req.body || {};
+    const currUpper = String(currency || 'EUR').toUpperCase();
+    const currLower = currUpper.toLowerCase();
+
+    let userId = null;
+    try {
+      const authHeader = req.headers.authorization || req.headers.Authorization || '';
+      if (authHeader.startsWith('Bearer ')) {
+        const decoded = jwt.verify(authHeader.slice(7), JWT_SECRET);
+        if (decoded.type === 'user') userId = decoded.userId;
+      }
+    } catch (_) {}
+
+    // Recompute the money values from trusted server data (never trust the client).
+    const productIds = (items || []).map((it) => it?.product_id ?? it?.product?.id ?? it?.id);
+    const promoRecord = promoCode ? await loadValidPromoRecord(promoCode, { userId, productIds }) : null;
+    const breakdown = computeTrustedOrderBreakdown(items, promoRecord, Number(shipping) || 0);
+
+    if (!breakdown.lines.length) {
+      return res.status(400).json({ success: false, message: 'Your cart is empty' });
+    }
+
+    const orderId = `ORD-${Date.now()}-${Math.random().toString(36).slice(2, 7).toUpperCase()}`;
+
+    // Dynamic, VAT-exclusive product prices (no Stripe Product Catalog required).
+    const lineItems = breakdown.lines.map((line) => ({
+      price_data: {
+        currency: currLower,
+        product_data: {
+          name: line.name,
+          description: line.description,
+          ...(STRIPE_PRODUCT_TAX_CODE ? { tax_code: STRIPE_PRODUCT_TAX_CODE } : {}),
+        },
+        unit_amount: toCents(line.unitAmount),
+        tax_behavior: 'exclusive',
+      },
+      quantity: line.quantity,
+    }));
+
+    // Apply the validated promo discount through a one-off Stripe coupon so Stripe
+    // Tax is calculated on the discounted base and the Checkout Session stays the
+    // single source of truth for discount / subtotal / tax / total.
+    const discounts = [];
+    if (breakdown.discount > 0) {
+      const subtotalCents = toCents(breakdown.subtotal);
+      const discountCents = Math.min(toCents(breakdown.discount), subtotalCents);
+      if (discountCents > 0 && subtotalCents > 0) {
+        try {
+          const coupon = await stripe.coupons.create(
+            {
+              amount_off: discountCents,
+              currency: currLower,
+              duration: 'once',
+              name: `Discount${promoRecord?.code ? ` (${promoRecord.code})` : ''}`.slice(0, 40),
+              metadata: { source: 'yokebud_promo', code: String(promoRecord?.code || '') },
+            },
+            { idempotencyKey: `yokebud-promo-${orderId}` }
+          );
+          discounts.push({ coupon: coupon.id });
+        } catch (couponErr) {
+          console.warn('Stripe promo coupon creation failed:', couponErr.message);
+        }
+      }
+    }
+
+    // Prefill the customer's shipping address on Stripe Checkout so the country,
+    // address and VAT match what the customer entered on our own checkout page.
+    // (Stripe Checkout ignores IP/locale defaults when the Customer has a shipping
+    // address that is supported by shipping_address_collection.)
+    const customerFullName = [customer?.firstName, customer?.lastName].filter(Boolean).join(' ') || customer?.name || '';
+    const stripeShipping = buildStripeShipping(shippingAddressInput);
+    let stripeCustomerId = null;
+    if (isStripeTaxEnabled() && (stripeShipping || customer?.email)) {
+      stripeCustomerId = await resolveStripeCustomerForShipping(customer?.email, customerFullName, stripeShipping);
+    }
+
+    const sessionParams = {
+      payment_method_types: ['card'],
+      mode: 'payment',
+      line_items: lineItems,
+      success_url: successUrl || (process.env.PUBLIC_SITE_URL || 'http://localhost:5173') + '/Checkout?session_id={CHECKOUT_SESSION_ID}',
+      cancel_url: cancelUrl || (process.env.PUBLIC_SITE_URL || 'http://localhost:5173') + '/cart',
+      metadata: {
+        order_id: orderId,
+        user_id: userId || '',
+        customer_email: customer?.email || '',
+        shipping_method: shippingMethod || '',
+        promo_code: promoRecord?.code || '',
+        items_count: String((items || []).length),
+      },
+      ...(stripeCustomerId
+        ? { customer: stripeCustomerId, customer_update: { shipping: 'auto' } }
+        : { customer_email: customer?.email || undefined }),
+      billing_address_collection: 'required',
+    };
+
+    if (discounts.length) sessionParams.discounts = discounts;
+
+    // Stripe Tax calculates the VAT from the customer's address, product tax codes
+    // and shipping. Never hardcode a VAT rate.
+    if (isStripeTaxEnabled()) {
+      sessionParams.automatic_tax = { enabled: true };
+      sessionParams.shipping_address_collection = { allowed_countries: STRIPE_ALLOWED_SHIPPING_COUNTRIES };
+    }
+
+    // Shipping is a VAT-exclusive shipping option so Stripe Tax also taxes it.
+    if (breakdown.shipping > 0) {
+      sessionParams.shipping_options = [{
+        shipping_rate_data: {
+          type: 'fixed_amount',
+          display_name: shippingMethod || 'Shipping',
+          fixed_amount: { amount: toCents(breakdown.shipping), currency: currLower },
+          tax_behavior: 'exclusive',
+          tax_code: STRIPE_SHIPPING_TAX_CODE,
+        },
+      }];
+    }
+
+    const session = await stripe.checkout.sessions.create(sessionParams);
+
+    conn = await pool.getConnection();
+    await ensurePendingStripeCheckoutsSchema(conn);
+    const name = [customer?.firstName, customer?.lastName].filter(Boolean).join(' ') || customer?.name || null;
+    const shippingAddress = customer ? {
+      name,
+      address: customer?.address || customer?.shippingAddress || null,
+      city: customer?.city || null,
+      state: customer?.state || null,
+      zip: customer?.zip || customer?.zip_code || null,
+      country: customer?.country || null,
+      phone: customer?.phone || null,
+    } : null;
+
+    // Persist trusted, server-recalculated amounts. VAT is added by Stripe Tax at
+    // payment time and read back from the paid session when finalizing the order.
+    const trustedTotals = {
+      subtotal: breakdown.subtotal, // VAT exclusive
+      discount: breakdown.discount,
+      shipping: breakdown.shipping,
+      tax: 0,
+      total: roundMoney(breakdown.subtotal - breakdown.discount + breakdown.shipping),
+      currency: currUpper,
+    };
+
+    await conn.query(
+      `INSERT INTO stripe_pending_checkouts (order_id, session_id, order_data)
+       VALUES (?, ?, ?)`,
+      [
+        orderId,
+        session.id,
+        JSON.stringify({
+          userId,
+          name,
+          customer: customer || null,
+          totals: trustedTotals,
+          currency: currUpper,
+          shippingMethod: shippingMethod || null,
+          shippingAddress,
+          items: items || [],
+          promoCode: promoRecord?.code || null,
+        }),
+      ]
+    );
+    conn.release();
+    conn = null;
+    res.json({ success: true, url: session.url, orderId });
+  } catch (err) {
+    if (conn) { try { conn.release(); } catch (_) {} }
+    console.error('Create checkout session error:', err);
+    res.status(500).json({ success: false, message: err.message || 'Failed to create checkout' });
+  }
+});
+
+app.post('/api/checkout', (req, res) => {
+  const sessionId = String(req.body?.sessionId || req.body?.paymentId || '');
+  if (!stripe || !sessionId.startsWith('cs_')) {
+    return res.status(400).json({
+      success: false,
+      message: 'A valid Stripe checkout session is required to confirm payment.',
+    });
+  }
+
+  stripe.checkout.sessions.retrieve(sessionId)
+    .then(async (session) => {
+      if (session.payment_status !== 'paid') {
+        return res.status(409).json({ success: false, message: 'Payment has not been completed' });
+      }
+      const result = await finalizePaidStripeSession(session);
+      return res.json({ success: true, orderId: result.orderId, totals: result.totals });
+    })
+    .catch((error) => {
+      console.error('Legacy Stripe checkout confirmation error:', error);
+      if (!res.headersSent) {
+        res.status(500).json({ success: false, message: 'Unable to confirm payment' });
+      }
+    });
+});
+
+// ==================== END ORDERS & CHECKOUT SYSTEM ====================
 
 
 // ==================== MESSAGE HANDLING ====================
 
 // Contact form submission
-app.post('/api/contact', async (req, res) => {
+app.post('/api/contact', formLimiter, async (req, res) => {
   try {
     const { name, email, whatsapp, message } = req.body;
 
@@ -10694,7 +9453,7 @@ const sendThisWeeksNewsletterToSubscriber = async (email, subscriptionToken) => 
 };
 
 // Subscribe to newsletter endpoint
-app.post('/api/subscribe', async (req, res) => {
+app.post('/api/subscribe', formLimiter, async (req, res) => {
   let connection;
   let emailSaved = false;
   try {
@@ -11394,53 +10153,21 @@ const normalizeNewsletterProducts = (productList) => {
 };
 
 const getWeeklyNewsletterCollections = async (connection) => {
-  const [discountedProducts] = await connection.query(`
-      SELECT p.*,
-             JSON_UNQUOTE(JSON_EXTRACT(p.images, '$[0]')) as firstImage
-      FROM products p
-      WHERE p.stock > 0
-        AND p.status = 'active'
-        AND p.discounted_price IS NOT NULL
-        AND p.discounted_price < p.price
-      ORDER BY p.updated_at DESC, p.created_at DESC
-      LIMIT 4
-    `);
-
-  const discountedIds = discountedProducts.map(product => Number(product.id)).filter(Boolean);
-  let latestProducts = [];
-
-  if (discountedIds.length > 0) {
-    const placeholders = discountedIds.map(() => '?').join(', ');
-    const [latestWithoutDiscounts] = await connection.query(
-      `
-        SELECT p.*,
-               JSON_UNQUOTE(JSON_EXTRACT(p.images, '$[0]')) as firstImage
-        FROM products p
-        WHERE p.stock > 0
-          AND p.status = 'active'
-          AND p.id NOT IN (${placeholders})
-        ORDER BY p.created_at DESC
-        LIMIT 4
-      `,
-      discountedIds
-    );
-    latestProducts = latestWithoutDiscounts;
-  } else {
-    const [latestOnly] = await connection.query(`
-        SELECT p.*,
-               JSON_UNQUOTE(JSON_EXTRACT(p.images, '$[0]')) as firstImage
-        FROM products p
-        WHERE p.stock > 0
-          AND p.status = 'active'
-        ORDER BY p.created_at DESC
-        LIMIT 4
-      `);
-    latestProducts = latestOnly;
-  }
+  const [latestProducts] = await connection.query(`
+    SELECT p.*,
+           JSON_UNQUOTE(JSON_EXTRACT(p.images, '$[0]')) as firstImage
+    FROM products p
+    WHERE p.status = 'active'
+      AND (
+        p.created_at >= DATE_SUB(NOW(), INTERVAL 7 DAY)
+        OR p.updated_at >= DATE_SUB(NOW(), INTERVAL 7 DAY)
+      )
+    ORDER BY GREATEST(COALESCE(p.updated_at, p.created_at), p.created_at) DESC
+  `);
 
   return {
     newArrivals: normalizeNewsletterProducts(latestProducts),
-    discounted: normalizeNewsletterProducts(discountedProducts)
+    discounted: []
   };
 };
 
@@ -11690,33 +10417,33 @@ Sitemap: https://www.yokebud.fi/sitemap.xml
     });
 
     // SPA fallback with Dynamic SEO for product pages
-    // SPA fallback with Dynamic SEO for product pages
-    app.get([
-      '/',
-      /^\/(?!api|uploads|assets|.*sitemap.*\.xml|sitemap\.xsl|robots\.txt|health|debug\/email-preview|.*\.(js|css|png|jpg|jpeg|gif|svg|ico|woff|woff2|ttf|eot|xsl)$).*/
-    ], async (req, res) => {
-      res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
-      res.setHeader('Pragma', 'no-cache');
-      res.setHeader('Expires', '0');
+// SPA fallback with Dynamic SEO for product pages
+app.get([
+  '/',
+  /^\/(?!api|uploads|assets|.*sitemap.*\.xml|sitemap\.xsl|robots\.txt|health|debug\/email-preview|.*\.(js|css|png|jpg|jpeg|gif|svg|ico|woff|woff2|ttf|eot|xsl)$).*/
+], async (req, res) => {
+  res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+  res.setHeader('Pragma', 'no-cache');
+  res.setHeader('Expires', '0');
 
-      const indexPath = path.join(distDir, 'index.html');
+  const indexPath = path.join(distDir, 'index.html');
 
-      // Product pages: inject server-rendered Open Graph / Twitter Card meta for social crawlers
-      if (productSocialSeo.extractProductIdFromRequestPath(req.path)) {
-        try {
-          const baseHtml = fs.readFileSync(indexPath, 'utf8');
-          const html = await productSocialSeo.buildProductSocialHtml(pool, req.path, baseHtml);
-          if (html) {
-            return res.send(html);
-          }
-        } catch (err) {
-          console.error('Error injecting product social meta tags:', err);
-        }
+  // Product pages: inject server-rendered Open Graph / Twitter Card meta for social crawlers
+  if (productSocialSeo.extractProductIdFromRequestPath(req.path)) {
+    try {
+      const baseHtml = fs.readFileSync(indexPath, 'utf8');
+      const html = await productSocialSeo.buildProductSocialHtml(pool, req.path, baseHtml);
+      if (html) {
+        return res.send(html);
       }
+    } catch (err) {
+      console.error('Error injecting product social meta tags:', err);
+    }
+  }
 
-      // Default fallback
-      res.sendFile(indexPath);
-    });
+  // Default fallback
+  res.sendFile(indexPath);
+});
   }
 } catch (_) { /* ignore */ }
 
@@ -12708,7 +11435,7 @@ app.delete('/api/admin/promo-codes/:id', requireAdminAuth, async (req, res) => {
 });
 
 // POST /api/promo-codes/validate — validate a promo code at checkout
-app.post('/api/promo-codes/validate', async (req, res) => {
+app.post('/api/promo-codes/validate', formLimiter, async (req, res) => {
   let conn;
   try {
     const { code, productIds, userId } = req.body;
@@ -12890,8 +11617,35 @@ app.post('/api/custom-laser-orders', async (req, res) => {
       ]
     );
 
+    const orderId = result.insertId;
+
+    // Fetch the full order (with customer info) so notifications carry complete data
+    const [orderRows] = await conn.query(`
+      SELECT clo.*, up.first_name, up.last_name, up.phone,
+             uc.email
+      FROM custom_laser_orders clo
+      LEFT JOIN user_profiles up ON up.id = clo.user_id
+      LEFT JOIN user_credentials uc ON uc.user_id = up.user_id
+      WHERE clo.id = ?
+      LIMIT 1
+    `, [orderId]);
+    const orderData = orderRows[0] || null;
+
     conn.release();
-    res.json({ success: true, message: 'Custom laser order submitted successfully', orderId: result.insertId });
+    conn = null;
+    res.json({ success: true, message: 'Custom laser order submitted successfully', orderId });
+
+    // Notify admin + customer and push a realtime update to connected clients
+    if (orderData) {
+      sendCustomLaserOrderAdminEmail(orderData).catch(err => console.error('Custom order admin email error:', err?.message || err));
+      sendCustomLaserOrderConfirmationEmail(orderData).catch(err => console.error('Custom order confirmation email error:', err?.message || err));
+    }
+    io.emit('custom_laser_order_created', {
+      orderId,
+      userId: profileId,
+      status: 'pending',
+      timestamp: new Date().toISOString()
+    });
   } catch (err) {
     if (conn) conn.release();
     res.status(500).json({ success: false, message: err.message });
@@ -12993,9 +11747,17 @@ app.put('/api/admin/custom-laser-orders/:id', requireAdminAuth, async (req, res)
   let conn;
   try {
     const { id } = req.params;
-    const { status, price, notes } = req.body;
+    const { status, price, notes, checkout_active } = req.body;
 
     conn = await pool.getConnection();
+
+    // Capture previous state to detect meaningful changes for notifications
+    const [prevRows] = await conn.query('SELECT * FROM custom_laser_orders WHERE id = ? LIMIT 1', [id]);
+    if (prevRows.length === 0) {
+      conn.release();
+      return res.status(404).json({ success: false, message: 'Custom laser order not found' });
+    }
+    const previous = prevRows[0];
 
     // Build update query dynamically
     const updates = [];
@@ -13013,6 +11775,10 @@ app.put('/api/admin/custom-laser-orders/:id', requireAdminAuth, async (req, res)
       updates.push('notes = ?');
       values.push(notes);
     }
+    if (checkout_active !== undefined) {
+      updates.push('checkout_active = ?');
+      values.push(checkout_active ? 1 : 0);
+    }
 
     if (updates.length === 0) {
       conn.release();
@@ -13025,21 +11791,60 @@ app.put('/api/admin/custom-laser-orders/:id', requireAdminAuth, async (req, res)
       values
     );
 
+    // Fetch the updated order along with customer details
+    const [updatedRows] = await conn.query(`
+      SELECT clo.*, up.first_name, up.last_name, up.phone,
+             uc.email
+      FROM custom_laser_orders clo
+      LEFT JOIN user_profiles up ON up.id = clo.user_id
+      LEFT JOIN user_credentials uc ON uc.user_id = up.user_id
+      WHERE clo.id = ?
+      LIMIT 1
+    `, [id]);
+    const updated = updatedRows[0] || null;
+
     // If checkout was activated, update inquiry checkout state if linked
     if (status === 'quote_ready' || status === 'approved') {
-      const [orders] = await conn.query('SELECT inquiry_id, price FROM custom_laser_orders WHERE id = ?', [id]);
-      if (orders.length > 0 && orders[0].inquiry_id) {
-        const order = orders[0];
-        const priceVal = order.price || 0.00;
+      if (updated && updated.inquiry_id) {
+        const priceVal = updated.price || 0.00;
         await conn.query(
           'UPDATE inquiry_conversations SET is_checkout_active = TRUE, price_data = ?, status = ?, updated_at = NOW() WHERE id = ?',
-          [JSON.stringify({ price: priceVal }), 'quote_ready', order.inquiry_id]
+          [JSON.stringify({ price: priceVal }), 'quote_ready', updated.inquiry_id]
         );
       }
     }
 
     conn.release();
+    conn = null;
+
+    const statusChanged = status !== undefined && String(status) !== String(previous.status);
+    const priceChanged = price !== undefined && Number(price ? parseFloat(price) : 0) !== Number(previous.price || 0);
+    // An explicit checkout activation is treated as an event even when the order was
+    // already active, so re-saving the checkout still notifies the customer.
+    const checkoutActivated = checkout_active !== undefined && Boolean(checkout_active);
+    const shouldNotifyCustomer = statusChanged || priceChanged || checkoutActivated;
+
     res.json({ success: true, message: 'Custom laser order updated successfully' });
+
+    // Push a realtime update to connected clients (customer + admin)
+    io.emit('custom_laser_order_updated', {
+      orderId: Number(id),
+      userId: updated?.user_id ?? previous.user_id ?? null,
+      status: updated?.status ?? previous.status,
+      price: updated?.price ?? previous.price,
+      checkout_active: updated ? Boolean(updated.checkout_active) : Boolean(previous.checkout_active),
+      timestamp: new Date().toISOString()
+    });
+
+    // Notify the customer when something meaningful changed
+    if (shouldNotifyCustomer && updated) {
+      if (!updated.email) {
+        console.warn(`⚠️ Custom order #${id} update email skipped: customer email missing`);
+      } else {
+        sendCustomLaserOrderUpdateEmail(updated, { statusChanged, priceChanged, checkoutActivated })
+          .catch(err => console.error('Custom order update email error:', err?.message || err));
+      }
+    }
   } catch (err) {
     if (conn) conn.release();
     res.status(500).json({ success: false, message: err.message });
@@ -13058,7 +11863,40 @@ const ensureInquiryForCustomOrder = async (orderId, res) => {
     }
     const order = orders[0];
 
+    // Product name and images the customer provided when placing the custom order
+    let orderImages = [];
+    try {
+      const parsedImages = JSON.parse(order.image_url || '[]');
+      orderImages = (Array.isArray(parsedImages) ? parsedImages : [parsedImages]).filter(Boolean);
+    } catch (e) {
+      if (order.image_url) orderImages = [order.image_url];
+    }
+    if (order.image_urls) {
+      try {
+        const extraImages = JSON.parse(order.image_urls);
+        if (Array.isArray(extraImages)) orderImages = orderImages.concat(extraImages.filter(Boolean));
+      } catch (e) { /* ignore malformed extra images */ }
+    }
+
+    const productData = {
+      id: 0,
+      product_name: `Custom Order: ${order.title}`,
+      isCustomOrder: true,
+      customOrderId: order.id,
+      description: order.description,
+      width: order.width,
+      height: order.height,
+      depth: order.depth,
+      material: order.material,
+      category: order.category,
+      price: order.price || 0,
+      product_photos: orderImages,
+      image: orderImages[0] || null
+    };
+
     if (order.inquiry_id) {
+      // Keep the stored product data in sync so the customer's details panel shows the order image/name
+      await conn.query('UPDATE inquiry_conversations SET product_data = ? WHERE id = ?', [JSON.stringify(productData), order.inquiry_id]);
       conn.release();
       return res.json({ success: true, inquiryId: order.inquiry_id });
     }
@@ -13087,20 +11925,6 @@ const ensureInquiryForCustomOrder = async (orderId, res) => {
       is_read: true,
       status: 'sent'
     }];
-
-    const productData = {
-      id: 0,
-      product_name: `Custom Order: ${order.title}`,
-      isCustomOrder: true,
-      customOrderId: order.id,
-      description: order.description,
-      width: order.width,
-      height: order.height,
-      depth: order.depth,
-      material: order.material,
-      category: order.category,
-      price: order.price || 0
-    };
 
     await conn.query(
       `INSERT INTO inquiry_conversations (
@@ -13260,22 +12084,22 @@ app.get('/share*', async (req, res) => {
   try {
     const originalPath = req.path.replace(/^\/share/, '') || '/';
     const indexPath = path.join(CLIENT_BUILD_PATH, 'index.html');
-
+    
     // Check if index.html exists
     if (!fs.existsSync(indexPath)) {
       console.warn('Client index.html not found, falling back to default');
       return res.sendFile(path.join(__dirname, '../client/index.html'));
     }
-
+    
     // Read index.html
     let html = fs.readFileSync(indexPath, 'utf8');
-
+    
     // Try to build social HTML
     const socialHtml = await productSocialSeo.buildProductSocialHtml(pool, originalPath, html);
     if (socialHtml) {
       return res.send(socialHtml);
     }
-
+    
     // Fallback to original index.html
     res.sendFile(indexPath);
   } catch (err) {
@@ -13286,6 +12110,1158 @@ app.get('/share*', async (req, res) => {
     } else {
       res.sendFile(path.join(__dirname, '../client/index.html'));
     }
+  }
+});
+
+
+// ==================== INQUIRY CHAT SYSTEM (merged from git master) ====================
+// Update admin_unread_count endpoint
+app.put('/api/inquiries/:inquiryId/admin-unread', async (req, res) => {
+  let connection;
+  try {
+    const { inquiryId } = req.params;
+    const { admin_unread_count } = req.body;
+
+    connection = await pool.getConnection();
+
+    await connection.query(
+      'UPDATE inquiry_conversations SET admin_unread_count = ?, updated_at = NOW() WHERE id = ?',
+      [admin_unread_count, inquiryId]
+    );
+
+    connection.release();
+
+    res.json({
+      success: true,
+      message: 'Admin unread count updated successfully'
+    });
+  } catch (error) {
+    console.error('Error updating admin unread count:', error);
+    if (connection) connection.release();
+    res.status(500).json({
+      success: false,
+      message: 'Failed to update admin unread count'
+    });
+  }
+});
+// ==================== ENHANCED API ENDPOINTS ====================
+
+// Mark messages as read with user type support
+app.put('/api/inquiries/:inquiryId/messages/read', async (req, res) => {
+  let connection;
+  try {
+    const { inquiryId } = req.params;
+    const { userId, userType } = req.body;
+
+    connection = await pool.getConnection();
+
+    // Get current inquiry
+    const [inquiries] = await connection.query(
+      'SELECT * FROM inquiry_conversations WHERE id = ?',
+      [inquiryId]
+    );
+
+    if (inquiries.length === 0) {
+      connection.release();
+      return res.status(404).json({
+        success: false,
+        message: 'Inquiry not found'
+      });
+    }
+
+    const inquiry = inquiries[0];
+    const currentMessages = JSON.parse(inquiry.messages || '[]');
+
+    // Mark messages as read based on user type
+    const updatedMessages = currentMessages.map(msg => {
+      if (userType === 'user' && msg.sender_type === 'admin') {
+        return { ...msg, is_read: true };
+      } else if (userType === 'admin' && msg.sender_type === 'user') {
+        return { ...msg, is_read: true };
+      }
+      return msg;
+    });
+
+    // Calculate new unread counts
+    let newUnreadCount = inquiry.unread_count || 0;
+    let newAdminUnreadCount = inquiry.admin_unread_count || 0;
+    let hasNewMessage = inquiry.has_new_message;
+
+    if (userType === 'user') {
+      newUnreadCount = 0;
+    } else if (userType === 'admin') {
+      newAdminUnreadCount = 0;
+    }
+
+    hasNewMessage = newUnreadCount > 0 || newAdminUnreadCount > 0;
+
+    // Update inquiry in database
+    await connection.query(
+      'UPDATE inquiry_conversations SET messages = ?, unread_count = ?, admin_unread_count = ?, has_new_message = ?, updated_at = NOW() WHERE id = ?',
+      [JSON.stringify(updatedMessages), newUnreadCount, newAdminUnreadCount, hasNewMessage, inquiryId]
+    );
+
+    connection.release();
+
+    // Emit real-time update
+    io.to(inquiryId).emit('messages_read', {
+      inquiryId: inquiryId,
+      userType: userType,
+      newUnreadCount: newUnreadCount,
+      newAdminUnreadCount: newAdminUnreadCount,
+      hasNewMessage: hasNewMessage
+    });
+
+    res.json({
+      success: true,
+      message: 'Messages marked as read',
+      newUnreadCount: newUnreadCount,
+      newAdminUnreadCount: newAdminUnreadCount,
+      hasNewMessage: hasNewMessage
+    });
+  } catch (error) {
+    console.error('Error marking messages as read:', error);
+    if (connection) connection.release();
+    res.status(500).json({
+      success: false,
+      message: 'Failed to mark messages as read: ' + error.message
+    });
+  }
+});
+// ==================== ENHANCED SOCKET.IO WITH PERSISTENT UNREAD COUNT ====================
+
+const connectedUsers = new Map();
+
+io.on('connection', (socket) => {
+  console.log('User connected:', socket.id);
+
+  // User joins with their user ID
+  socket.on('user_join', (userId) => {
+    connectedUsers.set(socket.id, { userId, type: 'user' });
+    console.log(`User ${userId} connected with socket ${socket.id}`);
+  });
+
+  // Admin joins inquiry room
+  socket.on('join_inquiry', (inquiryId) => {
+    socket.join(inquiryId);
+    connectedUsers.set(socket.id, { inquiryId, type: 'admin' });
+    console.log(`Admin ${socket.id} joined room: ${inquiryId}`);
+  });
+
+  // User joins their personal room for notifications
+  socket.on('join_user_room', (userId) => {
+    socket.join(`user_${userId}`);
+    console.log(`User ${userId} joined personal notification room`);
+  });
+
+  // Handle new message with PERSISTENT UNREAD COUNT
+  socket.on('send_message', async (data) => {
+    try {
+      const { inquiryId, message, senderType, files = [], temporaryId } = data;
+
+      console.log('Received message via socket:', { inquiryId, message, senderType, temporaryId });
+
+      const connection = await pool.getConnection();
+
+      // Get current inquiry with unread_count
+      const [inquiries] = await connection.query(
+        'SELECT * FROM inquiry_conversations WHERE id = ?',
+        [inquiryId]
+      );
+
+      if (inquiries.length === 0) {
+        connection.release();
+        socket.emit('message_error', { error: 'Inquiry not found', temporaryId });
+        return;
+      }
+
+      const inquiry = inquiries[0];
+      const currentMessages = JSON.parse(inquiry.messages || '[]');
+
+      // Duplicate check: block identical content from same sender within 60s
+      const lastMsg = currentMessages[currentMessages.length - 1];
+      const isDup = lastMsg && lastMsg.sender_type === senderType &&
+        (String(lastMsg.message || '').trim() === String(message || '').trim()) &&
+        (Math.abs(new Date(lastMsg.timestamp).getTime() - Date.now()) < 60000);
+      if (isDup) {
+        connection.release();
+        socket.emit('message_error', { error: 'Duplicate message detected', temporaryId, duplicate: true });
+        return;
+      }
+
+      // Create new message
+      const newMessage = {
+        id: uuidv4(),
+        sender_type: senderType,
+        message: message,
+        files: files,
+        timestamp: new Date().toISOString(),
+        is_read: senderType === 'admin',
+        status: 'delivered'
+      };
+
+      // Add to messages array
+      currentMessages.push(newMessage);
+
+      // Calculate new unread count - CRITICAL: Only increment for admin messages
+      let newUnreadCount = inquiry.unread_count || 0;
+      if (senderType === 'admin') {
+        newUnreadCount += 1; // Increment unread count for new admin messages
+      }
+
+      console.log(`Unread count update - Before: ${inquiry.unread_count}, After: ${newUnreadCount}, Sender: ${senderType}`);
+
+      // Update inquiry in database with new unread count
+      await connection.query(
+        `UPDATE inquiry_conversations SET 
+          messages = ?, 
+          last_activity = NOW(),
+          updated_at = NOW(),
+          unread_count = ?,
+          status = CASE 
+            WHEN status = 'new' AND ? = 'admin' THEN 'processing'
+            WHEN status = 'new' AND ? = 'user' THEN 'pending'
+            ELSE status
+          END
+         WHERE id = ?`,
+        [JSON.stringify(currentMessages), newUnreadCount, senderType, senderType, inquiryId]
+      );
+
+      connection.release();
+
+      // Emit message to all clients in the room
+      io.to(inquiryId).emit('new_message', {
+        ...newMessage,
+        inquiryId: inquiryId,
+        temporaryId: temporaryId
+      });
+
+      // Send confirmation back to sender
+      socket.emit('message_sent', {
+        success: true,
+        message: newMessage,
+        temporaryId: temporaryId
+      });
+
+      // REAL-TIME NOTIFICATION: Notify user about new admin message
+      if (senderType === 'admin') {
+        // Emit to user's personal room
+        io.to(`user_${inquiry.user_id}`).emit('new_admin_message', {
+          type: 'new_message',
+          inquiryId: inquiryId,
+          message: message,
+          inquiryNumber: inquiry.inquiry_number,
+          productName: JSON.parse(inquiry.product_data).product_name,
+          unreadCount: newUnreadCount,
+          timestamp: new Date().toISOString()
+        });
+
+        // Also emit global notification for navbar with PERSISTENT count
+        io.to(`user_${inquiry.user_id}`).emit('unread_count_update', {
+          userId: inquiry.user_id,
+          totalUnread: newUnreadCount
+        });
+
+        console.log(`Notification sent to user ${inquiry.user_id} for new admin message, unread count: ${newUnreadCount}`);
+        try { await sendInquiryNotification(inquiry, message, 'admin'); } catch (e) { console.error('Inquiry email error:', e); }
+      }
+
+      console.log('Message saved and broadcasted:', newMessage.id);
+
+    } catch (error) {
+      console.error('Socket message error:', error);
+      socket.emit('message_error', {
+        error: 'Failed to send message',
+        temporaryId: data.temporaryId
+      });
+    }
+  });
+
+  // Handle message read status with PERSISTENT unread count update
+  socket.on('mark_messages_read', async (data) => {
+    try {
+      const { inquiryId, messageIds, userId } = data;
+      const connection = await pool.getConnection();
+
+      // Get current inquiry
+      const [inquiries] = await connection.query(
+        'SELECT messages, user_id, unread_count FROM inquiry_conversations WHERE id = ?',
+        [inquiryId]
+      );
+
+      if (inquiries.length > 0) {
+        const inquiry = inquiries[0];
+        const currentMessages = JSON.parse(inquiry.messages || '[]');
+
+        // Mark messages as read and update status
+        const updatedMessages = currentMessages.map(msg => {
+          if (messageIds.includes(msg.id) || (messageIds.length === 0 && msg.sender_type === 'admin')) {
+            return { ...msg, is_read: true, status: 'read' };
+          }
+          return msg;
+        });
+
+        // Calculate EXACT unread count - only unread admin messages
+        const newUnreadCount = updatedMessages.filter(msg =>
+          msg.sender_type === 'admin' && !msg.is_read
+        ).length;
+
+        console.log(`Marking messages read - Before: ${inquiry.unread_count}, After: ${newUnreadCount}`);
+
+        // Update in database with exact count
+        await connection.query(
+          'UPDATE inquiry_conversations SET messages = ?, unread_count = ?, updated_at = NOW() WHERE id = ?',
+          [JSON.stringify(updatedMessages), newUnreadCount, inquiryId]
+        );
+
+        connection.release();
+
+        // Notify all clients in the room
+        io.to(inquiryId).emit('messages_read', {
+          inquiryId: inquiryId,
+          messageIds: messageIds.length === 0 ?
+            currentMessages.filter(msg => msg.sender_type === 'admin').map(msg => msg.id) :
+            messageIds,
+          newUnreadCount: newUnreadCount
+        });
+
+        // Update navbar notification for user with PERSISTENT count
+        if (userId) {
+          // Get total unread count for user from database
+          const [userInquiries] = await connection.query(
+            'SELECT SUM(unread_count) as total_unread FROM inquiry_conversations WHERE user_id = ?',
+            [userId]
+          );
+
+          const totalUnread = userInquiries[0].total_unread || 0;
+
+          io.to(`user_${userId}`).emit('unread_count_update', {
+            userId: userId,
+            totalUnread: totalUnread
+          });
+
+          console.log(`Total unread count for user ${userId}: ${totalUnread}`);
+        }
+      }
+    } catch (error) {
+      console.error('Error marking messages as read:', error);
+    }
+  });
+
+  // Mark all messages as read for a user - PERSISTENT VERSION
+  socket.on('mark_all_messages_read', async (data) => {
+    try {
+      const { userId } = data;
+      const connection = await pool.getConnection();
+
+      // Get all user inquiries
+      const [inquiries] = await connection.query(
+        'SELECT * FROM inquiry_conversations WHERE user_id = ?',
+        [userId]
+      );
+
+      for (const inquiry of inquiries) {
+        const currentMessages = JSON.parse(inquiry.messages || '[]');
+        const updatedMessages = currentMessages.map(msg => ({
+          ...msg,
+          is_read: msg.sender_type === 'admin' ? true : msg.is_read
+        }));
+
+        // Set unread_count to 0 for this inquiry
+        await connection.query(
+          'UPDATE inquiry_conversations SET messages = ?, unread_count = 0, updated_at = NOW() WHERE id = ?',
+          [JSON.stringify(updatedMessages), inquiry.id]
+        );
+
+        // Emit to inquiry room that messages are read
+        io.to(inquiry.id).emit('messages_read', {
+          inquiryId: inquiry.id,
+          messageIds: currentMessages.filter(msg => msg.sender_type === 'admin').map(msg => msg.id),
+          newUnreadCount: 0
+        });
+      }
+
+      // Emit notification update for navbar
+      io.to(`user_${userId}`).emit('unread_count_update', {
+        userId: userId,
+        totalUnread: 0
+      });
+
+      connection.release();
+
+      console.log(`All messages marked as read for user ${userId}`);
+    } catch (error) {
+      console.error('Socket error marking all messages read:', error);
+    }
+  });
+
+  // Get real-time unread count when user connects - FROM DATABASE
+  socket.on('get_unread_count', async (data) => {
+    try {
+      const { userId } = data;
+      const connection = await pool.getConnection();
+
+      const [result] = await connection.query(
+        'SELECT SUM(unread_count) as total_unread FROM inquiry_conversations WHERE user_id = ?',
+        [userId]
+      );
+
+      const totalUnread = result[0].total_unread || 0;
+
+      connection.release();
+
+      // Send current unread count from database to user
+      socket.emit('unread_count_update', {
+        userId: userId,
+        totalUnread: totalUnread
+      });
+
+      console.log(`Initial unread count for user ${userId}: ${totalUnread}`);
+
+    } catch (error) {
+      console.error('Error getting unread count:', error);
+    }
+  });
+
+  socket.on('disconnect', () => {
+    console.log('User disconnected:', socket.id);
+    const userData = connectedUsers.get(socket.id);
+    if (userData) {
+      connectedUsers.delete(socket.id);
+    }
+  });
+});
+// ==================== MARK ALL MESSAGES READ ENDPOINT - PERSISTENT ====================
+app.put('/api/inquiries/mark-all-read', async (req, res) => {
+  let connection;
+  try {
+    const token = req.headers.authorization?.replace('Bearer ', '');
+    if (!token) {
+      return res.status(401).json({
+        success: false,
+        message: 'Authentication required'
+      });
+    }
+
+    const decoded = jwt.verify(token, JWT_SECRET);
+    const userId = decoded.userId;
+
+    connection = await pool.getConnection();
+
+    // Get all user inquiries
+    const [inquiries] = await connection.query(
+      'SELECT * FROM inquiry_conversations WHERE user_id = ?',
+      [userId]
+    );
+
+    // Mark all admin messages as read in each inquiry and set unread_count to 0
+    for (const inquiry of inquiries) {
+      const currentMessages = JSON.parse(inquiry.messages || '[]');
+      const updatedMessages = currentMessages.map(msg => ({
+        ...msg,
+        is_read: msg.sender_type === 'admin' ? true : msg.is_read
+      }));
+
+      await connection.query(
+        'UPDATE inquiry_conversations SET messages = ?, unread_count = 0, updated_at = NOW() WHERE id = ?',
+        [JSON.stringify(updatedMessages), inquiry.id]
+      );
+    }
+
+    connection.release();
+
+    // Emit socket event for real-time update
+    io.to(`user_${userId}`).emit('unread_count_update', {
+      userId: userId,
+      totalUnread: 0
+    });
+
+    res.json({
+      success: true,
+      message: 'All messages marked as read'
+    });
+  } catch (error) {
+    console.error('Error marking all messages as read:', error);
+    if (connection) connection.release();
+    res.status(500).json({
+      success: false,
+      message: 'Failed to mark messages as read'
+    });
+  }
+});
+
+// ==================== GET USER'S UNREAD COUNT ENDPOINT - FROM DATABASE ====================
+app.get('/api/user/unread-count', async (req, res) => {
+  let connection;
+  try {
+    const token = req.headers.authorization?.replace('Bearer ', '');
+    if (!token) {
+      return res.status(401).json({
+        success: false,
+        message: 'Authentication required'
+      });
+    }
+
+    const decoded = jwt.verify(token, JWT_SECRET);
+    const userId = decoded.userId;
+
+    connection = await pool.getConnection();
+
+    const [result] = await connection.query(
+      'SELECT SUM(unread_count) as total_unread FROM inquiry_conversations WHERE user_id = ?',
+      [userId]
+    );
+
+    connection.release();
+
+    const totalUnread = result[0].total_unread || 0;
+
+    res.json({
+      success: true,
+      totalUnread: totalUnread
+    });
+  } catch (error) {
+    console.error('Error getting unread count:', error);
+    if (connection) connection.release();
+    res.status(500).json({
+      success: false,
+      message: 'Failed to get unread count'
+    });
+  }
+});
+// ==================== ENHANCED INQUIRY SYSTEM WITH PERSISTENT UNREAD COUNT ====================
+
+// Create or get inquiry - INITIALIZE unread_count to 0
+app.post('/api/inquiries', async (req, res) => {
+  let connection;
+  try {
+    const { userId, product, customerInfo } = req.body;
+
+    if (!userId || !product || !customerInfo) {
+      return res.status(400).json({
+        success: false,
+        message: 'Missing required fields'
+      });
+    }
+
+    // NEW: Check for initial message to prevent empty inquiry creation
+    const { initialMessage } = req.body;
+
+    connection = await pool.getConnection();
+
+    // Check if inquiry already exists for this user-product combination
+    const [existingInquiries] = await connection.query(
+      'SELECT * FROM inquiry_conversations WHERE user_id = ? AND product_id = ?',
+      [userId, product.id]
+    );
+
+    let inquiry;
+
+    if (existingInquiries.length > 0) {
+      // Existing inquiry found - use the existing one
+      inquiry = existingInquiries[0];
+
+      // Update inquiry timestamp but keep unread_count
+      await connection.query(
+        'UPDATE inquiry_conversations SET last_activity = NOW(), updated_at = NOW() WHERE id = ?',
+        [inquiry.id]
+      );
+
+      console.log('Existing inquiry found:', inquiry.id, 'unread_count:', inquiry.unread_count);
+    } else {
+      // If creating NEW inquiry, REQUIRE an initial message
+      if (!initialMessage || !initialMessage.trim()) {
+        connection.release();
+        // If no message, we return success: false but with a specific code or just don't create it.
+        // However, the frontend expects a success if it wants to just "check".
+        // But "check" should be done via GET /api/inquiries/user/... or similar.
+        // This POST is for CREATION/RETRIEVAL.
+        // If we strictly want to prevent empty creation, we fail here.
+        return res.status(400).json({
+          success: false,
+          message: 'Initial message required for new inquiry'
+        });
+      }
+
+      const inquiryId = generateInquiryId(userId, product.id);
+      const inquiryNumber = generateInquiryNumber();
+
+      // Prepare initial messages array
+      const initialMessages = [{
+        id: uuidv4(),
+        sender_type: 'user',
+        message: initialMessage,
+        files: [],
+        timestamp: new Date().toISOString(),
+        is_read: true, // User's own message is read
+        status: 'sent'
+      }];
+
+      // Create new inquiry with unread_count = 0 (or 1? No, user sent it, admin hasn't read it? 
+      // The schema says unread_count. Is it for User or Admin?
+      // Usually unread_count in this app seems to be for User (based on GET /api/user/unread-count).
+      // So if User sends message, unread_count for User is 0.
+      // Admin unread count is tracked differently or derived?
+      // Wait, line 2610: "if (senderType === 'admin') newUnreadCount += 1".
+      // So unread_count is "Unread by User".
+      // So creating new inquiry (by User), unread_count = 0.
+
+      await connection.query(
+        `INSERT INTO inquiry_conversations (
+          id, user_id, product_id, inquiry_number, 
+          customer_name, customer_email, customer_phone, customer_country,
+          product_data, messages, status, created_at, updated_at, last_activity, unread_count
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NOW(), NOW(), NOW(), ?)`,
+        [
+          inquiryId,
+          userId,
+          product.id,
+          inquiryNumber,
+          customerInfo.name,
+          customerInfo.email,
+          customerInfo.phone,
+          customerInfo.country,
+          JSON.stringify({
+            ...product,
+            selectedSize: product.selectedSize || 'Customizable',
+            quantity: product.quantity || 1
+          }),
+          JSON.stringify(initialMessages), // Initialize with first message
+          'new',
+          0 // Initial unread_count = 0
+        ]
+      );
+
+      const [newInquiries] = await connection.query(
+        'SELECT * FROM inquiry_conversations WHERE id = ?',
+        [inquiryId]
+      );
+
+      inquiry = newInquiries[0];
+      console.log('New inquiry created:', inquiryId, 'unread_count: 0');
+
+      // Notify admin about new inquiry via Socket.IO
+      io.emit('admin_notification', {
+        type: 'new_inquiry',
+        inquiryId: inquiryId,
+        message: 'New inquiry received',
+        customerName: customerInfo.name,
+        productName: product.name
+      });
+
+      // ALSO Emit specific event that AdminInquiry.jsx listens for
+      io.emit('admin_new_inquiry', {
+        inquiryId: inquiryId,
+        customerName: customerInfo.name,
+        productName: product.name,
+        timestamp: new Date().toISOString()
+      });
+
+      // Send email notification for new inquiry
+      try {
+        await sendInquiryNotification(inquiry, initialMessage, 'user');
+      } catch (emailError) {
+        console.error('Failed to send new inquiry email:', emailError);
+      }
+    }
+
+    // Parse the messages
+    const messages = JSON.parse(inquiry.messages || '[]');
+
+    connection.release();
+
+    res.json({
+      success: true,
+      inquiry: {
+        ...inquiry,
+        product_data: inquiry.product_data ? JSON.parse(inquiry.product_data) : {},
+        messages: messages,
+        price_data: inquiry.price_data ? JSON.parse(inquiry.price_data) : null
+      },
+      isNewInquiry: existingInquiries.length === 0
+    });
+  } catch (error) {
+    console.error('Error managing inquiry:', error);
+    if (connection) connection.release();
+    res.status(500).json({
+      success: false,
+      message: 'Failed to manage inquiry: ' + error.message
+    });
+  }
+});
+
+// Get user's inquiries - RETURN PERSISTENT unread_count
+app.get('/api/inquiries/user/:userId', async (req, res) => {
+  let connection;
+  try {
+    const { userId } = req.params;
+
+    connection = await pool.getConnection();
+
+    const [inquiries] = await connection.query(
+      'SELECT * FROM inquiry_conversations WHERE user_id = ? ORDER BY last_activity DESC',
+      [userId]
+    );
+
+    const parsedInquiries = inquiries.map(inquiry => ({
+      ...inquiry,
+      product_data: JSON.parse(inquiry.product_data),
+      messages: JSON.parse(inquiry.messages || '[]'),
+      price_data: inquiry.price_data ? JSON.parse(inquiry.price_data) : null
+    }));
+
+    connection.release();
+
+    res.json({
+      success: true,
+      inquiries: parsedInquiries
+    });
+  } catch (error) {
+    console.error('Error fetching user inquiries:', error);
+    if (connection) connection.release();
+    res.status(500).json({
+      success: false,
+      message: 'Failed to fetch user inquiries: ' + error.message
+    });
+  }
+});
+
+// Get specific inquiry with real-time support
+app.get('/api/inquiries/:inquiryId', async (req, res) => {
+  let connection;
+  try {
+    const { inquiryId } = req.params;
+
+    connection = await pool.getConnection();
+
+    const [inquiries] = await connection.query(
+      'SELECT * FROM inquiry_conversations WHERE id = ?',
+      [inquiryId]
+    );
+
+    if (inquiries.length === 0) {
+      connection.release();
+      return res.status(404).json({
+        success: false,
+        message: 'Inquiry not found'
+      });
+    }
+
+    const inquiry = inquiries[0];
+    const parsedInquiry = {
+      ...inquiry,
+      product_data: JSON.parse(inquiry.product_data),
+      messages: JSON.parse(inquiry.messages || '[]'),
+      price_data: inquiry.price_data ? JSON.parse(inquiry.price_data) : null
+    };
+
+    connection.release();
+
+    res.json({
+      success: true,
+      inquiry: parsedInquiry
+    });
+  } catch (error) {
+    console.error('Error fetching inquiry details:', error);
+    if (connection) connection.release();
+    res.status(500).json({
+      success: false,
+      message: 'Failed to fetch inquiry details: ' + error.message
+    });
+  }
+});
+
+// Get all inquiries for admin - IMPROVED WITH REAL-TIME SUPPORT
+app.get('/api/inquiries', async (req, res) => {
+  let connection;
+  try {
+    connection = await pool.getConnection();
+
+    const [inquiries] = await connection.query(
+      'SELECT * FROM inquiry_conversations ORDER BY last_activity DESC'
+    );
+
+    const parsedInquiries = inquiries.map(inquiry => {
+      const messages = JSON.parse(inquiry.messages || '[]');
+      return {
+        ...inquiry,
+        product_data: inquiry.product_data ? JSON.parse(inquiry.product_data) : {},
+        messages: messages,
+        price_data: inquiry.price_data ? JSON.parse(inquiry.price_data) : null
+      };
+    });
+
+    connection.release();
+
+    res.json(parsedInquiries);
+  } catch (error) {
+    console.error('Error fetching inquiries:', error);
+    if (connection) connection.release();
+    res.status(500).json({
+      success: false,
+      message: 'Failed to fetch inquiries: ' + error.message
+    });
+  }
+});
+
+// Send message to inquiry - WITH PERSISTENT UNREAD COUNT
+app.post('/api/inquiries/:inquiryId/messages', async (req, res) => {
+  let connection;
+  try {
+    const { inquiryId } = req.params;
+    const { message, senderType, files = [] } = req.body;
+
+    if ((!message || !message.trim()) && files.length === 0) {
+      return res.status(400).json({
+        success: false,
+        message: 'Message or files are required'
+      });
+    }
+
+    connection = await pool.getConnection();
+
+    // Get current inquiry with unread_count
+    const [inquiries] = await connection.query(
+      'SELECT * FROM inquiry_conversations WHERE id = ?',
+      [inquiryId]
+    );
+
+    if (inquiries.length === 0) {
+      connection.release();
+      return res.status(404).json({
+        success: false,
+        message: 'Inquiry not found'
+      });
+    }
+
+    const inquiry = inquiries[0];
+    const currentMessages = JSON.parse(inquiry.messages || '[]');
+
+    // Create new message
+    const newMessage = {
+      id: uuidv4(),
+      sender_type: senderType,
+      message: (message || '').trim(),
+      files: files,
+      timestamp: new Date().toISOString(),
+      is_read: senderType === 'admin'
+    };
+
+    // Add to messages array
+    currentMessages.push(newMessage);
+
+    // Calculate new unread count - ONLY increment for admin messages
+    let newUnreadCount = inquiry.unread_count || 0;
+    if (senderType === 'admin') {
+      newUnreadCount += 1;
+    }
+
+    console.log(`API Message - Before: ${inquiry.unread_count}, After: ${newUnreadCount}, Sender: ${senderType}`);
+
+    // Determine new status
+    let newStatus = inquiry.status;
+    if (senderType === 'admin' && inquiry.status === 'new') {
+      newStatus = 'processing';
+    } else if (senderType === 'user' && inquiry.status === 'new') {
+      newStatus = 'pending';
+    }
+
+    // Update inquiry in database with PERSISTENT unread_count
+    await connection.query(
+      `UPDATE inquiry_conversations SET 
+        messages = ?, 
+        status = ?,
+        last_activity = NOW(),
+        updated_at = NOW(),
+        unread_count = ?
+       WHERE id = ?`,
+      [JSON.stringify(currentMessages), newStatus, newUnreadCount, inquiryId]
+    );
+
+    connection.release();
+
+    // Emit real-time message to all connected clients
+    io.to(inquiryId).emit('new_message', {
+      ...newMessage,
+      inquiryId: inquiryId
+    });
+
+    // REAL-TIME NOTIFICATION: Notify user about new admin message
+    if (senderType === 'admin') {
+      // Emit to user's personal room
+      io.to(`user_${inquiry.user_id}`).emit('new_admin_message', {
+        type: 'new_message',
+        inquiryId: inquiryId,
+        message: message,
+        inquiryNumber: inquiry.inquiry_number,
+        productName: JSON.parse(inquiry.product_data).product_name,
+        unreadCount: newUnreadCount,
+        timestamp: new Date().toISOString()
+      });
+
+      // Also emit global notification for navbar with PERSISTENT count
+      io.to(`user_${inquiry.user_id}`).emit('unread_count_update', {
+        userId: inquiry.user_id,
+        totalUnread: newUnreadCount
+      });
+    }
+
+    // Notify admin about new user message
+    if (senderType === 'user') {
+      io.emit('admin_notification', {
+        type: 'new_message',
+        inquiryId: inquiryId,
+        message: 'New message from customer',
+        customerName: inquiry.customer_name
+      });
+    }
+
+    // Send email notification
+    try {
+      await sendInquiryNotification(inquiry, message, senderType);
+    } catch (emailError) {
+      console.error('Failed to send inquiry notification email:', emailError);
+    }
+
+    res.json({
+      success: true,
+      message: 'Message sent successfully',
+      messageData: newMessage,
+      status: newStatus,
+      unreadCount: newUnreadCount
+    });
+  } catch (error) {
+    console.error('Error sending message:', error);
+    if (connection) connection.release();
+    res.status(500).json({
+      success: false,
+      message: 'Failed to send message: ' + error.message
+    });
+  }
+});
+// Update inquiry status
+app.put('/api/inquiries/:inquiryId/status', async (req, res) => {
+  let connection;
+  try {
+    const { inquiryId } = req.params;
+    const { status } = req.body;
+
+    if (!status) {
+      return res.status(400).json({
+        success: false,
+        message: 'Status is required'
+      });
+    }
+
+    connection = await pool.getConnection();
+
+    // Debug: log customization_mode for incoming update
+    console.log('UPDATE product - customization_mode:', req.body.customization_mode);
+    const [result] = await connection.query(
+      'UPDATE inquiry_conversations SET status = ?, updated_at = NOW() WHERE id = ?',
+      [status, inquiryId]
+    );
+
+    // Emit status update via Socket.IO
+    io.to(inquiryId).emit('inquiry_status_updated', {
+      inquiryId: inquiryId,
+      status: status,
+      updated_at: new Date().toISOString()
+    });
+
+    connection.release();
+
+    if (result.affectedRows === 0) {
+      return res.status(404).json({
+        success: false,
+        message: 'Inquiry not found'
+      });
+    }
+
+    res.json({
+      success: true,
+      message: 'Status updated successfully'
+    });
+  } catch (error) {
+    console.error('Error updating inquiry status:', error);
+    if (connection) connection.release();
+    res.status(500).json({
+      success: false,
+      message: 'Failed to update status: ' + error.message
+    });
+  }
+});
+
+// Activate checkout for inquiry
+app.put('/api/inquiries/:inquiryId/activate-checkout', async (req, res) => {
+  let connection;
+  try {
+    const { inquiryId } = req.params;
+    const { prices, status = 'completed' } = req.body;
+
+    if (!prices || Object.keys(prices).length === 0) {
+      return res.status(400).json({
+        success: false,
+        message: 'Price data is required'
+      });
+    }
+
+    connection = await pool.getConnection();
+
+    const [result] = await connection.query(
+      'UPDATE inquiry_conversations SET price_data = ?, status = ?, is_checkout_active = TRUE, updated_at = NOW() WHERE id = ?',
+      [JSON.stringify(prices), status, inquiryId]
+    );
+
+    // Emit checkout activation via Socket.IO
+    io.to(inquiryId).emit('checkout_activated', {
+      inquiryId: inquiryId,
+      prices: prices,
+      status: status
+    });
+
+    connection.release();
+
+    if (result.affectedRows === 0) {
+      return res.status(404).json({
+        success: false,
+        message: 'Inquiry not found'
+      });
+    }
+
+    res.json({
+      success: true,
+      message: 'Checkout activated successfully',
+      status: status
+    });
+  } catch (error) {
+    console.error('Error activating checkout:', error);
+    if (connection) connection.release();
+    res.status(500).json({
+      success: false,
+      message: 'Failed to activate checkout: ' + error.message
+    });
+  }
+});
+
+// File upload for inquiry attachments
+app.post('/api/inquiries/:inquiryId/upload', async (req, res) => {
+  let connection;
+  try {
+    if (!req.files || Object.keys(req.files).length === 0) {
+      return res.status(400).json({
+        success: false,
+        message: 'No files were uploaded.'
+      });
+    }
+
+    const { inquiryId } = req.params;
+    const files = Array.isArray(req.files.files) ? req.files.files : [req.files.files];
+    const uploadResults = [];
+
+    // Validate inquiry exists
+    connection = await pool.getConnection();
+    const [inquiries] = await connection.query(
+      'SELECT id, user_id FROM inquiry_conversations WHERE id = ?',
+      [inquiryId]
+    );
+
+    if (inquiries.length === 0) {
+      connection.release();
+      return res.status(404).json({
+        success: false,
+        message: 'Inquiry not found'
+      });
+    }
+
+    const toSlug = (s) => String(s || '').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '');
+    let inquiryFolder = `yokebud craft/inquiries/${inquiryId}`;
+    try {
+      const uid = inquiries[0] && inquiries[0].user_id;
+      if (uid) {
+        const [userRows] = await connection.query('SELECT first_name, last_name FROM user_profiles WHERE user_id = ? LIMIT 1', [uid]);
+        let name = `user-${uid}`;
+        if (userRows.length > 0) {
+          const fn = userRows[0].first_name || '';
+          const ln = userRows[0].last_name || '';
+          const full = `${fn} ${ln}`.trim();
+          name = full || name;
+        }
+        const userSlug = toSlug(name);
+        inquiryFolder = `yokebud craft/users/${userSlug}/inquiries/${inquiryId}`;
+      }
+    } catch (_) { }
+
+    // Upload each file to Cloudinary
+    for (const file of files) {
+      const allowedTypes = [
+        'image/jpeg', 'image/png', 'image/webp', 'image/gif',
+        'application/pdf',
+        'text/plain',
+        'application/msword',
+        'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+        'application/vnd.ms-excel',
+        'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+        'application/zip',
+        'application/vnd.rar'
+      ];
+
+      if (!allowedTypes.includes(file.mimetype)) {
+        connection.release();
+        return res.status(400).json({
+          success: false,
+          message: 'Invalid file type. Only images, PDF, documents, and archives are allowed.'
+        });
+      }
+
+      try {
+        const result = await new Promise((resolve, reject) => {
+          const uploadStream = cloudinary.uploader.upload_stream(
+            {
+              folder: inquiryFolder,
+              public_id: `file_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`,
+              resource_type: 'auto'
+            },
+            (error, result) => {
+              if (error) {
+                console.error('Cloudinary upload error:', error);
+                reject(error);
+              } else {
+                resolve(result);
+              }
+            }
+          );
+          uploadStream.end(file.data);
+        });
+
+        uploadResults.push({
+          url: result.secure_url,
+          public_id: result.public_id,
+          name: file.name,
+          type: file.mimetype,
+          size: file.size
+        });
+      } catch (uploadError) {
+        console.error('File upload failed:', uploadError);
+        continue;
+      }
+    }
+
+    connection.release();
+
+    res.json({
+      success: true,
+      message: `${uploadResults.length} file(s) uploaded successfully`,
+      files: uploadResults
+    });
+  } catch (error) {
+    console.error('Upload endpoint error:', error);
+    if (connection) connection.release();
+    res.status(500).json({
+      success: false,
+      message: 'Failed to upload files',
+      error: error.message
+    });
   }
 });
 
