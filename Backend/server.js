@@ -465,7 +465,7 @@ async function ensureProductVariantsSchema() {
 
 ensureProductVariantsSchema();
 
-async function ensureProductVariationsSchema() {
+async function ensurpZEAWYtiB6bJ16NuLbGCc6CZ6jJdKfb63() {
   let connection;
   try {
     connection = await pool.getConnection();
@@ -495,10 +495,10 @@ async function ensureProductVariationsSchema() {
   }
 }
 
-ensureProductVariationsSchema();
+ensurpZEAWYtiB6bJ16NuLbGCc6CZ6jJdKfb63();
 
 // ===== এই ফাংশনটি যোগ করুন =====
-async function ensureQuantityDiscountRangesSchema() {
+async function ensurpZEAWYtiB6bJ16NuLbGCc6CZ6jJdKfb63() {
   let connection;
   try {
     connection = await pool.getConnection();
@@ -524,7 +524,7 @@ async function ensureQuantityDiscountRangesSchema() {
   }
 }
 
-ensureQuantityDiscountRangesSchema();
+ensurpZEAWYtiB6bJ16NuLbGCc6CZ6jJdKfb63();
 
 async function ensureCustomLaserOrdersSchema() {
   let connection;
@@ -631,7 +631,7 @@ async function ensureAdminOtpSchema() {
 
 ensureAdminOtpSchema();
 
-async function ensureCategoriesExtendedSchema() {
+async function ensurpZEAWYtiB6bJ16NuLbGCc6CZ6jJdKfb63() {
   let connection;
   try {
     connection = await pool.getConnection();
@@ -672,7 +672,7 @@ async function ensureCategoriesExtendedSchema() {
   }
 }
 
-ensureCategoriesExtendedSchema();
+ensurpZEAWYtiB6bJ16NuLbGCc6CZ6jJdKfb63();
 
 async function ensureSeoSchema() {
   let connection;
@@ -949,7 +949,7 @@ async function ensureProductPreorderSchema() {
 
 ensureProductPreorderSchema();
 
-async function ensureProductStockStatusSchema() {
+async function ensurpZEAWYtiB6bJ16NuLbGCc6CZ6jJdKfb63() {
   let connection;
   try {
     connection = await pool.getConnection();
@@ -974,7 +974,7 @@ async function ensureProductStockStatusSchema() {
   }
 }
 
-ensureProductStockStatusSchema();
+ensurpZEAWYtiB6bJ16NuLbGCc6CZ6jJdKfb63();
 
 async function ensureEngravingTypeSchema() {
   let connection;
@@ -8155,7 +8155,7 @@ const parseOrderRow = (o) => {
   return parsed;
 };
 
-async function ensurePendingStripeCheckoutsSchema(connection) {
+async function ensurpZEAWYtiB6bJ16NuLbGCc6CZ6jJdKfb63(connection) {
   await connection.query(`
     CREATE TABLE IF NOT EXISTS stripe_pending_checkouts (
       order_id VARCHAR(100) NOT NULL PRIMARY KEY,
@@ -8290,7 +8290,7 @@ async function loadValidPromoRecord(code, { userId = null, productIds = [] } = {
 
 // Distribute the discount across product lines (proportional, last line absorbs
 // the rounding remainder) so Stripe Tax is calculated on the discounted base.
-function distributeDiscountAcrossLines(lines, discount) {
+function distrpZEAWYtiB6bJ16NuLbGCc6CZ6jJdKfb63(lines, discount) {
   const totals = lines.map((line) => line.lineTotal);
   const sum = totals.reduce((acc, value) => acc + value, 0);
   if (!(discount > 0) || sum <= 0) return totals;
@@ -8389,7 +8389,7 @@ async function calculateStripeTaxForBreakdown(breakdown, currency, address) {
   if (!stripe) return { available: false, reason: 'stripe_unavailable' };
   if (!isStripeTaxEnabled()) return { available: false, reason: 'tax_disabled' };
 
-  const discountedLineTotals = distributeDiscountAcrossLines(breakdown.lines, breakdown.discount);
+  const discountedLineTotals = distrpZEAWYtiB6bJ16NuLbGCc6CZ6jJdKfb63(breakdown.lines, breakdown.discount);
   const lineItems = breakdown.lines
     .map((line, idx) => ({
       amount: toCents(discountedLineTotals[idx]),
@@ -8510,7 +8510,7 @@ async function finalizePaidStripeSession(session) {
 
   const connection = await pool.getConnection();
   try {
-    await ensurePendingStripeCheckoutsSchema(connection);
+    await ensurpZEAWYtiB6bJ16NuLbGCc6CZ6jJdKfb63(connection);
     await connection.beginTransaction();
 
     const [pendingRows] = await connection.query(
@@ -8663,7 +8663,7 @@ app.post('/api/stripe/webhook', async (req, res) => {
     } else if (event.type === 'checkout.session.expired') {
       const connection = await pool.getConnection();
       try {
-        await ensurePendingStripeCheckoutsSchema(connection);
+        await ensurpZEAWYtiB6bJ16NuLbGCc6CZ6jJdKfb63(connection);
         await connection.query('DELETE FROM stripe_pending_checkouts WHERE session_id = ?', [event.data.object.id]);
       } finally {
         connection.release();
@@ -9026,7 +9026,7 @@ app.post('/api/create-checkout-session', async (req, res) => {
     const session = await stripe.checkout.sessions.create(sessionParams);
 
     conn = await pool.getConnection();
-    await ensurePendingStripeCheckoutsSchema(conn);
+    await ensurpZEAWYtiB6bJ16NuLbGCc6CZ6jJdKfb63(conn);
     const name = [customer?.firstName, customer?.lastName].filter(Boolean).join(' ') || customer?.name || null;
     const shippingAddress = customer ? {
       name,
