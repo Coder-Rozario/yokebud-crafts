@@ -12117,6 +12117,7 @@ server.listen(PORT, async () => {
     console.error('Initial sitemap generation failed:', err.message);
   }
 
+  
   console.log(`Enhanced Socket.IO server with persistent unread count initialized`);
   console.log(`Environment: ${process.env.NODE_ENV || 'development'}`);
 
