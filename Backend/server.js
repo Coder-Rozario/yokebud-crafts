@@ -13067,6 +13067,78 @@ app.post('/api/inquiries/:inquiryId/messages', async (req, res) => {
     });
   }
 });
+
+// Unsend a single message from an inquiry conversation.
+// Removes the message (and its attachments) from the stored thread, deletes the
+// uploaded assets from Cloudinary, and tells every open conversation view to drop
+// the bubble in real time.
+app.delete('/api/inquiries/:inquiryId/messages/:messageId', async (req, res) => {
+  let connection;
+  try {
+    const { inquiryId, messageId } = req.params;
+    connection = await pool.getConnection();
+
+    const [inquiries] = await connection.query(
+      'SELECT id, messages FROM inquiry_conversations WHERE id = ?',
+      [inquiryId]
+    );
+
+    if (inquiries.length === 0) {
+      connection.release();
+      return res.status(404).json({ success: false, message: 'Inquiry not found' });
+    }
+
+    let currentMessages = [];
+    try {
+      currentMessages = JSON.parse(inquiries[0].messages || '[]');
+    } catch (_) {
+      currentMessages = [];
+    }
+
+    const target = currentMessages.find((m) => m && m.id === messageId);
+    if (!target) {
+      connection.release();
+      return res.status(404).json({ success: false, message: 'Message not found' });
+    }
+
+    const remaining = currentMessages.filter((m) => !(m && m.id === messageId));
+
+    await connection.query(
+      `UPDATE inquiry_conversations
+         SET messages = ?, last_activity = NOW(), updated_at = NOW()
+       WHERE id = ?`,
+      [JSON.stringify(remaining), inquiryId]
+    );
+
+    connection.release();
+
+    // Best-effort removal of the attached files from Cloudinary so the image is
+    // gone for good. PDFs/documents uploaded with resource_type 'auto' can live
+    // under either 'image' or 'raw', so try both and ignore failures.
+    const files = Array.isArray(target.files) ? target.files : [];
+    for (const file of files) {
+      if (!file || !file.public_id) continue;
+      const resourceTypes = file.type && file.type.startsWith('image/') ? ['image', 'raw'] : ['raw', 'image'];
+      for (const resourceType of resourceTypes) {
+        try {
+          const result = await cloudinary.uploader.destroy(file.public_id, { resource_type: resourceType, invalidate: true });
+          if (result && (result.result === 'ok' || result.result === 'not found')) break;
+        } catch (cloudErr) {
+          console.warn('Cloudinary delete failed for message attachment:', cloudErr && cloudErr.message ? cloudErr.message : cloudErr);
+        }
+      }
+    }
+
+    io.to(inquiryId).emit('message_deleted', { inquiryId, messageId });
+
+    res.json({ success: true, message: 'Message deleted', messageId });
+  } catch (error) {
+    console.error('Error deleting message:', error);
+    if (connection) connection.release();
+    res.status(500).json({ success: false, message: 'Failed to delete message: ' + error.message });
+  }
+});
+
 // Update inquiry status
 app.put('/api/inquiries/:inquiryId/status', async (req, res) => {
   let connection;
