@@ -13401,7 +13401,7 @@ const PORT = process.env.PORT || 5000;
 server.listen(PORT, async () => {
   console.log(`Server running on port ${PORT}`);
 
-  // Initial sitemap generation on startup
+  // Initial sitemap generation on startup 
   try {
     await regenerateSitemap();
   } catch (err) {
